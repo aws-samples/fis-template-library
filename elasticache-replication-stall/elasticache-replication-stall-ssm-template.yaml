@@ -22,7 +22,8 @@ parameters:
       - WRITE
       - ALL
     description: >-
-      WRITE stalls the replication stream while the replica still serves reads.
+      WRITE stalls the replication stream while the replica keeps serving reads
+      (under heavy writes on small nodes it can stop answering reads too).
       ALL additionally blocks reads on that replica. Use WRITE when your application
       reads from replicas, otherwise the experiment cannot tell a replication stall
       apart from a read node being taken out of service.
@@ -30,23 +31,31 @@ parameters:
     type: String
     default: "30000"
     description: >-
-      Pause duration in milliseconds. The pause expires on its own, so the fault is
-      self-healing even if the experiment is interrupted.
+      Single-pause mode: total stall duration in milliseconds. PauseMode=WRITE holds
+      it by re-issuing short CLIENT PAUSE WRITE slices (at most 5 s each), so stopping
+      the experiment ends the pause within one slice; under heavy writes the replica can
+      take minutes to recover after that. PauseMode=ALL issues one CLIENT PAUSE of this
+      length, which a stop cannot shorten: it ends only when it expires. Either way the
+      pause expires on its own, so it ends even if the injector becomes unreachable.
+      Ignored in duty-cycle mode.
     allowedPattern: "^([1-9][0-9]{2,6})$"
   DurationSeconds:
     type: String
     default: "60"
     description: >-
       Single-pause mode (DutyCyclePercent=0): how long this document keeps observing
-      after injection; set it at or above PauseMilliseconds / 1000 so that recovery is
-      captured. Duty-cycle mode: how long the repeating pauses are issued. 1-3600,
-      bounded by the InjectReplicationStall step timeout.
+      after injection. It must be at or above PauseMilliseconds / 1000, and validation
+      rejects a smaller value, so the observation window outlasts the pause and the pause
+      expires inside it (an ALL pause cannot be ended early). Duty-cycle mode: how long the
+      repeating pauses are issued. 1-3600, bounded by the InjectReplicationStall step timeout.
     allowedPattern: "^([1-9][0-9]{0,2}|[1-2][0-9]{3}|3[0-5][0-9]{2}|3600)$"
   DutyCyclePercent:
     type: String
     default: "0"
     description: >-
-      0 (default) issues one CLIENT PAUSE of PauseMilliseconds. 1-99 switches to
+      0 (default) runs a single-pause stall of PauseMilliseconds (in WRITE mode the
+      document re-issues it as short slices so a stop ends it quickly; in ALL mode it is
+      one uninterruptible pause). 1-99 switches to
       duty-cycle mode, which issues a pause of CyclePeriodMilliseconds x
       DutyCyclePercent / 100 at the start of every period for DurationSeconds, so the
       replica repeatedly falls behind and catches up. PauseMilliseconds is ignored in
@@ -115,7 +124,30 @@ mainSteps:
           command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 is required but not installed."; exit 1; }
           command -v aws >/dev/null 2>&1 || { echo "ERROR: the AWS CLI is required but not installed."; exit 1; }
 
+          umask 077
           mkdir -p /tmp/fis
+          # Check type and ownership BEFORE chmod so a symlink swapped in after mkdir is
+          # never chmod-followed, and refuse a /tmp/fis the current user does not own.
+          if [ -L /tmp/fis ] || [ ! -d /tmp/fis ] || [ "$(stat -c '%u' /tmp/fis)" != "$(id -u)" ]; then
+            echo "ERROR: /tmp/fis must be a non-symlink directory owned by the current user; refusing to use it."; exit 1
+          fi
+          chmod 700 /tmp/fis
+          # SSM Run Command sets SSM_COMMAND_ID to this experiment's command id, shared
+          # by all three steps of one run and unique across runs (verified live on a
+          # schemaVersion 2.2 document). It keys the state file so one run cannot read or
+          # unpause another's target. Fallback: parse the id from this script's own path
+          # (/var/lib/amazon/ssm/<instance>/document/orchestration/<command-id>/...).
+          RUN_ID="${SSM_COMMAND_ID:-}"
+          [ -z "$RUN_ID" ] && RUN_ID="$(printf '%s' "${BASH_SOURCE[0]:-$0}" | grep -oiE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -n1)"
+          [ -z "$RUN_ID" ] && RUN_ID="default"
+          if [ "$RUN_ID" = "default" ]; then echo "ERROR: could not determine the SSM command id for per-run state isolation; refusing to run."; exit 1; fi
+          # /tmp/fis is verified above as a non-symlink directory owned by this user, but a
+          # local user could still have left a symlink named ec_replication_stall.py inside it.
+          # Unlink it first: rm -f removes the symlink itself rather than following it, so the
+          # write below always lands on a fresh regular file and can never be redirected through
+          # an attacker-controlled target. The inject and restore steps also check the helper
+          # for ownership and symlinks before running it as root.
+          rm -f /tmp/fis/ec_replication_stall.py
           cat > /tmp/fis/ec_replication_stall.py <<'FISPYEOF'
           #!/usr/bin/env python3
           """Stall ElastiCache replication via CLIENT PAUSE on replica nodes.
@@ -140,24 +172,37 @@ mainSteps:
               both by the discovery path and by the node's own INFO replication.
               Anything else is SKIPPED - pausing a primary would be a far larger
               fault than the one under test.
-            * CLIENT PAUSE expires on its own, so the fault self-heals even if the
-              experiment is interrupted. CLIENT UNPAUSE is issued as a safety net.
+            * CLIENT PAUSE expires on its own, so the pause ends even if the
+              experiment is interrupted. RestoreAndVerify also issues CLIENT UNPAUSE,
+              which cannot end an ALL pause early.
           """
 
           import argparse
+          import fcntl
+          import glob
           import json
           import os
+          import re
           import socket
           import ssl
           import subprocess
-          import sys
+          import threading
           import time
 
-          STATE = "/tmp/fis/ec_replication_stall_state.json"
+          STATE_DIR = "/tmp/fis"
+          # State is keyed to the SSM command id (passed as --run-id) so two
+          # overlapping runs on the same injector never read or remove each
+          # other's state. Set in main() once --run-id is parsed.
+          STATE = None
+
+
+          _LOG_LOCK = threading.Lock()
 
 
           def log(msg):
-              print(time.strftime("[%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + "] " + str(msg), flush=True)
+              line = time.strftime("[%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + "] " + str(msg)
+              with _LOG_LOCK:
+                  print(line, flush=True)
 
 
           def read_reply(fh):
@@ -343,7 +388,15 @@ mainSteps:
                       "ConfigurationEndpoint, so the topology cannot be read.")
               log("Cluster mode enabled. Reading topology from CLUSTER SHARDS at %s:%s"
                   % (host, port))
-              shards = send(host, port, use_tls, "CLUSTER", "SHARDS", timeout=10.0)
+              try:
+                  shards = send(host, port, use_tls, "CLUSTER", "SHARDS", timeout=10.0)
+              except RuntimeError as exc:
+                  raise SystemExit(
+                      "ERROR: the configuration endpoint did not accept CLUSTER SHARDS (%s). On a "
+                      "cluster-mode-enabled group this document reads the topology with CLUSTER "
+                      "SHARDS, which was added in Redis OSS 7.0 (every Valkey version has it). The "
+                      "minimum supported engine for cluster mode enabled is Redis OSS 7.0 or Valkey; "
+                      "nothing was paused." % exc)
               api_groups = group.get("NodeGroups") or []
               dns_index = node_dns_index(group, region)
 
@@ -512,13 +565,44 @@ mainSteps:
               return args.cycle_period_ms * args.duty_cycle_percent // 100
 
 
-          def action_validate(args):
-              if os.path.exists(STATE):
-                  raise SystemExit(
-                      "ERROR: %s already exists, so another run of this experiment is still in "
-                      "flight on this instance. Remove the file only after confirming that no "
-                      "pause is active." % STATE)
+          def claim_run_slot():
+              """Refuse to start while any run's state file exists, and create this run's own
+              state file in the same step. Both happen under an exclusive lock on the state
+              directory, so two runs that start at the same moment cannot both pass the check."""
+              dir_fd = os.open(STATE_DIR, os.O_RDONLY)
+              try:
+                  fcntl.flock(dir_fd, fcntl.LOCK_EX)
+                  existing = sorted(glob.glob(os.path.join(
+                      STATE_DIR, "ec_replication_stall_state.*.json")))
+                  if existing:
+                      raise SystemExit(
+                          "ERROR: another run of this experiment is still in flight on this instance "
+                          "(state file(s): %s). Each run's state file is named after its SSM command "
+                          "id, and this document refuses to start a second overlapping run, which could "
+                          "unpause the first run's target. If you are certain no pause is active, remove "
+                          "the stale state file(s) and retry." % ", ".join(existing))
+                  with open(STATE, "x") as fh:
+                      json.dump({"replicas": [], "primaries": [], "cluster_enabled": None,
+                                 "claimed": time.time()}, fh)
+              finally:
+                  os.close(dir_fd)
 
+
+          def action_validate(args):
+              claim_run_slot()
+              try:
+                  validate_and_record(args)
+              except BaseException:
+                  # Validation failed after this run claimed its slot: release the slot so the
+                  # next run is not refused. Only this run's own state file is removed.
+                  try:
+                      os.remove(STATE)
+                  except OSError:
+                      pass
+                  raise
+
+
+          def validate_and_record(args):
               if not 0 <= args.duty_cycle_percent <= 99:
                   raise SystemExit("ERROR: DutyCyclePercent must be 0-99, got %s"
                                    % args.duty_cycle_percent)
@@ -534,8 +618,17 @@ mainSteps:
                       % (duty_pause_ms(args), args.pause_mode, args.cycle_period_ms,
                          args.duty_cycle_percent, args.duration_seconds))
               else:
-                  log("Single-pause mode: CLIENT PAUSE %d %s, observed for %d s."
-                      % (args.pause_milliseconds, args.pause_mode, args.duration_seconds))
+                  need = -(-args.pause_milliseconds // 1000)
+                  if args.duration_seconds < need:
+                      raise SystemExit(
+                          "ERROR: DurationSeconds (%d) must be at least PauseMilliseconds / 1000 "
+                          "(%d) in single-pause mode, so the observation window outlasts the pause "
+                          "and RestoreAndVerify runs after it has expired. PauseMode=ALL cannot be "
+                          "ended early - CLIENT UNPAUSE is itself blocked while an ALL pause is in "
+                          "effect - so the pause must be allowed to expire inside the window."
+                          % (args.duration_seconds, need))
+                  log("Single-pause mode: %s stall of %d ms, observed for %d s."
+                      % (args.pause_mode, args.pause_milliseconds, args.duration_seconds))
 
               replicas, primaries, cluster_enabled = resolve(args)
               log("Topology: cluster_mode_enabled=%s, %d replica target(s), %d primary node(s)."
@@ -552,8 +645,16 @@ mainSteps:
                           "it a replica. Refusing to continue." % (node["id"], info.get("role")))
                   log("  %s role=slave master_link_status=%s"
                       % (node["id"], info.get("master_link_status")))
-                  reply = send(node["host"], node["port"], args.use_tls,
-                               "CLIENT", "PAUSE", 1, args.pause_mode)
+                  try:
+                      reply = send(node["host"], node["port"], args.use_tls,
+                                   "CLIENT", "PAUSE", 1, args.pause_mode)
+                  except RuntimeError as exc:
+                      raise SystemExit(
+                          "ERROR: %s did not accept 'CLIENT PAUSE 1 %s' (%s). The WRITE/ALL pause "
+                          "mode and CLIENT UNPAUSE this experiment needs were added in Redis OSS "
+                          "6.2 (every Valkey version has them). Check the cache engine version; "
+                          "the minimum supported is Redis OSS 6.2 or Valkey."
+                          % (node["id"], args.pause_mode, exc))
                   log("  %s CLIENT PAUSE 1 %s returned %s"
                       % (node["id"], args.pause_mode, reply))
 
@@ -655,6 +756,79 @@ mainSteps:
                   raise SystemExit("ERROR: no pause was issued in duty-cycle mode.")
 
 
+          def hold_write_pause(node, args, slice_cap_ms, pause_deadline, stats):
+              """Keep CLIENT PAUSE WRITE in effect on one replica until pause_deadline.
+
+              Each slice lasts at most slice_cap_ms and is re-issued halfway through, so a
+              re-issue has half a slice to land before the previous slice expires. CLIENT
+              PAUSE only ever extends the pause end time, so re-issuing early never
+              shortens the stall. Every target runs in its own thread, so a slow or
+              unreachable replica cannot delay the re-issue for any other target.
+              """
+              reissue_timeout = max(2.0, slice_cap_ms / 1000.0)
+              while True:
+                  remaining_ms = int((pause_deadline - time.time()) * 1000)
+                  if remaining_ms <= 0:
+                      return
+                  slice_ms = min(slice_cap_ms, remaining_ms)
+                  # Re-check the role before each slice. A failover mid-run can promote this
+                  # replica; WRITE does not block INFO, so the check is cheap, and pausing a
+                  # primary's writes would be a far larger fault. A failed INFO is ignored
+                  # (the node was a replica at injection) so it does not open a gap.
+                  try:
+                      role = info_replication(node["host"], node["port"], args.use_tls,
+                                              timeout=1.0).get("role")
+                  except Exception:
+                      role = None
+                  if role is not None and role != "slave":
+                      stats["stopped"] = role
+                      # A failover promoted this node. CLIENT UNPAUSE is not a write command, so
+                      # it is accepted during a WRITE pause; it ends the slice already in effect
+                      # so the new primary's writes are not held for the rest of the slice.
+                      try:
+                          send(node["host"], node["port"], args.use_tls, "CLIENT", "UNPAUSE",
+                               timeout=2.0)
+                          ended = "sent CLIENT UNPAUSE to end the slice already in effect"
+                      except Exception as exc:
+                          ended = ("CLIENT UNPAUSE failed (%s: %s); the slice in effect expires "
+                                   "within %d ms" % (type(exc).__name__, exc, slice_cap_ms))
+                      log("STOPPED pausing %s: it now reports role=%r (likely a failover); %s."
+                          % (node["id"], role, ended))
+                      return
+                  sent_at = time.time()
+                  try:
+                      reply = send(node["host"], node["port"], args.use_tls,
+                                   "CLIENT", "PAUSE", slice_ms, "WRITE", timeout=reissue_timeout)
+                  except Exception as exc:
+                      stats["failed"] += 1
+                      count = stats["failed"]
+                      if count in (1, 5, 20) or count % 50 == 0:
+                          held = ("the last slice issued holds for at most %d ms after it was sent" % slice_cap_ms
+                                  if stats["issued"] else "no slice is in effect yet")
+                          log("WARNING: re-issue of CLIENT PAUSE on %s failed (%s: %s); %s and the "
+                              "loop retries. %d failure(s) so far." % (node["id"], type(exc).__name__,
+                              exc, held, count))
+                      time.sleep(min(0.5, max(0.0, pause_deadline - time.time())))
+                      continue
+                  stats["issued"] += 1
+                  if stats["issued"] == 1:
+                      log("INJECTED: shard=%s %s CLIENT PAUSE %s WRITE returned %s (re-issued halfway "
+                          "through each <=%d ms slice, so a stop ends the pause within one slice)"
+                          % (node["shard"], node["id"], slice_ms, reply, slice_cap_ms))
+                  if slice_ms >= remaining_ms:
+                      return  # this slice already reaches the end of the pause
+                  time.sleep(max(0.0, sent_at + slice_ms / 2000.0 - time.time()))
+
+
+          def run_write_holder(node, args, slice_cap_ms, pause_deadline, stats):
+              try:
+                  hold_write_pause(node, args, slice_cap_ms, pause_deadline, stats)
+              except BaseException as exc:  # a thread must never die silently
+                  stats["error"] = "%s: %s" % (type(exc).__name__, exc)
+                  log("ERROR: the pause loop for %s ended unexpectedly (%s). Its last slice expires "
+                      "within %d ms." % (node["id"], stats["error"], slice_cap_ms))
+
+
           def action_inject(args):
               with open(STATE) as fh:
                   state = json.load(fh)
@@ -669,21 +843,116 @@ mainSteps:
                       % duty_pause_ms(args))
                   return
 
+              # Re-check each target's role immediately before injecting. A failover
+              # between validate and inject can promote a replica, and pausing a
+              # primary would be a far larger fault than the one under test.
+              active = []
               for node in replicas:
-                  reply = send(node["host"], node["port"], args.use_tls,
-                               "CLIENT", "PAUSE", args.pause_milliseconds, args.pause_mode)
-                  log("INJECTED: shard=%s %s CLIENT PAUSE %s %s returned %s"
-                      % (node["shard"], node["id"], args.pause_milliseconds,
-                         args.pause_mode, reply))
+                  try:
+                      role = info_replication(node["host"], node["port"], args.use_tls,
+                                              timeout=5.0).get("role")
+                  except Exception as exc:
+                      log("SKIPPING %s before injection: role re-check failed (%s: %s)."
+                          % (node["id"], type(exc).__name__, exc))
+                      continue
+                  if role != "slave":
+                      log("SKIPPING %s before injection: it now reports role=%r (likely a "
+                          "failover). Not pausing it." % (node["id"], role))
+                      continue
+                  active.append(node)
+              if not active:
+                  raise SystemExit(
+                      "ERROR: no target still reports role=slave at injection time; aborting "
+                      "without pausing anything.")
 
-              interval = min(10, max(1, args.duration_seconds // 6))
-              deadline = time.time() + args.duration_seconds
+              obs_interval = min(10, max(1, args.duration_seconds // 6))
+
+              if args.pause_mode == "ALL":
+                  # ALL blocks every ordinary client command on the replica. A second
+                  # CLIENT PAUSE cannot re-block the node without first letting the current
+                  # one expire (it queues behind the active ALL pause), and CLIENT UNPAUSE
+                  # cannot end an ALL pause early either. Re-issuing short slices would
+                  # therefore leave a gap at every slice boundary in which the replica
+                  # applies its whole backlog and catches up, capping the lag and destroying
+                  # the sustained stall this experiment is meant to inject. So ALL issues a
+                  # SINGLE CLIENT PAUSE of PauseMilliseconds. The deliberate trade-off: a
+                  # stop cannot shorten an ALL pause (stopping cancels this document, and
+                  # only the pause expiring on its own ends the pause). Choose
+                  # PauseMilliseconds as the longest ALL outage you are willing to wait out,
+                  # or use PauseMode=WRITE for a long fault you can stop early.
+                  issued_all = 0
+                  for node in active:
+                      try:
+                          reply = send(node["host"], node["port"], args.use_tls,
+                                       "CLIENT", "PAUSE", args.pause_milliseconds, "ALL")
+                          issued_all += 1
+                          log("INJECTED: shard=%s %s CLIENT PAUSE %s ALL returned %s. A stop "
+                              "cannot shorten an ALL pause; it expires on its own after %s ms."
+                              % (node["shard"], node["id"], args.pause_milliseconds, reply,
+                                 args.pause_milliseconds))
+                      except Exception as exc:
+                          log("WARNING: CLIENT PAUSE ALL on %s failed (%s: %s)."
+                              % (node["id"], type(exc).__name__, exc))
+                  if not issued_all:
+                      raise SystemExit(
+                          "ERROR: no replica accepted CLIENT PAUSE ALL; nothing was injected. "
+                          "Check the replica's health and the cache port path from the injector.")
+                  deadline = time.time() + args.duration_seconds
+                  while time.time() < deadline:
+                      time.sleep(max(0.0, min(obs_interval, deadline - time.time())))
+                      log_primary_view(primaries, args.use_tls)
+                  log("Observation window finished. The ALL pause expires on its own after "
+                      "%s ms." % args.pause_milliseconds)
+                  return
+
+              # PauseMode=WRITE: hold the stall by re-issuing a short CLIENT PAUSE WRITE (at most
+              # 5 s) halfway through each slice. CLIENT PAUSE WRITE does not block the CLIENT
+              # PAUSE command itself, so each re-issue takes effect at once and the write stall
+              # stays continuous. No pause time is queued ahead, so stopping the experiment
+              # (which cancels this document) lets the last slice expire within one slice
+              # instead of leaving the replica stalled for up to PauseMilliseconds. Each target
+              # is held by its own thread, so a slow or unreachable target cannot delay the
+              # others.
+              slice_cap_ms = min(args.pause_milliseconds, 5000)
+              start = time.time()
+              pause_deadline = start + args.pause_milliseconds / 1000.0
+              holders = []
+              for node in active:
+                  stats = {"issued": 0, "failed": 0, "stopped": None, "error": None}
+                  thread = threading.Thread(target=run_write_holder,
+                                            args=(node, args, slice_cap_ms, pause_deadline, stats))
+                  thread.daemon = True
+                  thread.start()
+                  holders.append((node, thread, stats))
+              next_obs = start + obs_interval
+              while any(thread.is_alive() for _, thread, _ in holders):
+                  if time.time() >= next_obs:
+                      log_primary_view(primaries, args.use_tls)
+                      while next_obs <= time.time():
+                          next_obs += obs_interval
+                  time.sleep(0.2)
+              for node, _, stats in holders:
+                  note = ""
+                  if stats["stopped"]:
+                      note += "; stopped because the node reported role=%r" % stats["stopped"]
+                  if stats["error"]:
+                      note += "; ended early: %s" % stats["error"]
+                  log("Pause loop for %s: %d slice(s) issued, %d re-issue failure(s)%s."
+                      % (node["id"], stats["issued"], stats["failed"], note))
+              if not any(stats["issued"] for _, _, stats in holders):
+                  raise SystemExit(
+                      "ERROR: every CLIENT PAUSE re-issue failed; the replica never accepted a "
+                      "pause, so nothing was injected. Check the replica's health and the cache "
+                      "port path from the injector.")
+
+              deadline = start + args.duration_seconds
               while time.time() < deadline:
-                  time.sleep(interval)
+                  time.sleep(max(0.0, min(obs_interval, deadline - time.time())))
                   log_primary_view(primaries, args.use_tls)
 
-              log("Observation window finished. The pause expires on its own after %s ms."
-                  % args.pause_milliseconds)
+              log("Observation window finished. No further pause is issued; the last slice "
+                  "expires on its own within %d ms, which also bounds how long a stop would "
+                  "leave the replica paused." % slice_cap_ms)
 
 
           def action_restore(args):
@@ -734,10 +1003,17 @@ mainSteps:
               parser.add_argument("--use-tls", default="false")
               parser.add_argument("--duty-cycle-percent", type=int, default=0)
               parser.add_argument("--cycle-period-ms", type=int, default=1000)
+              parser.add_argument("--run-id", default="")
               args = parser.parse_args()
               args.use_tls = str(args.use_tls).lower() == "true"
               args.target_shard_id = (args.target_shard_id or "").strip()
               args.region = (args.region or "").strip() or instance_region()
+              global STATE
+              run_id = re.sub(r"[^A-Za-z0-9._-]", "_", (args.run_id or "").strip())
+              if not run_id or run_id == "default":
+                  raise SystemExit("ERROR: --run-id is required so that each run keeps its own state "
+                                   "file; refusing to run.")
+              STATE = os.path.join(STATE_DIR, "ec_replication_stall_state.%s.json" % run_id)
               log("action=%s replication_group=%s region=%s mode=%s pause_ms=%s duration=%s "
                   "scope=%s shard=%s tls=%s duty=%s%% period_ms=%s"
                   % (args.action, args.replication_group_id, args.region, args.pause_mode,
@@ -764,7 +1040,8 @@ mainSteps:
             --target-shard-id '{{TargetShardId}}' \
             --use-tls '{{UseTls}}' \
             --duty-cycle-percent '{{DutyCyclePercent}}' \
-            --cycle-period-ms '{{CyclePeriodMilliseconds}}'
+            --cycle-period-ms '{{CyclePeriodMilliseconds}}' \
+            --run-id "$RUN_ID"
 
   - action: aws:runShellScript
     name: InjectReplicationStall
@@ -778,6 +1055,20 @@ mainSteps:
         - |
           #!/bin/bash
           set -uo pipefail
+          # SSM Run Command sets SSM_COMMAND_ID to this experiment's command id, shared
+          # by all three steps of one run and unique across runs (verified live on a
+          # schemaVersion 2.2 document). It keys the state file so one run cannot read or
+          # unpause another's target. Fallback: parse the id from this script's own path
+          # (/var/lib/amazon/ssm/<instance>/document/orchestration/<command-id>/...).
+          RUN_ID="${SSM_COMMAND_ID:-}"
+          [ -z "$RUN_ID" ] && RUN_ID="$(printf '%s' "${BASH_SOURCE[0]:-$0}" | grep -oiE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -n1)"
+          [ -z "$RUN_ID" ] && RUN_ID="default"
+          if [ "$RUN_ID" = "default" ]; then echo "ERROR: could not determine the SSM command id for per-run state isolation; refusing to run."; exit 1; fi
+          if [ -L /tmp/fis ] || [ ! -d /tmp/fis ] || [ "$(stat -c '%u' /tmp/fis)" != "$(id -u)" ] \
+             || [ -L /tmp/fis/ec_replication_stall.py ] || [ ! -f /tmp/fis/ec_replication_stall.py ] \
+             || [ "$(stat -c '%u' /tmp/fis/ec_replication_stall.py)" != "$(id -u)" ]; then
+            echo "ERROR: /tmp/fis or its helper is not a current-user-owned, non-symlink path; refusing to execute it."; exit 1
+          fi
           python3 /tmp/fis/ec_replication_stall.py inject \
             --replication-group-id '{{ReplicationGroupId}}' \
             --region '{{Region}}' \
@@ -788,7 +1079,8 @@ mainSteps:
             --target-shard-id '{{TargetShardId}}' \
             --use-tls '{{UseTls}}' \
             --duty-cycle-percent '{{DutyCyclePercent}}' \
-            --cycle-period-ms '{{CyclePeriodMilliseconds}}'
+            --cycle-period-ms '{{CyclePeriodMilliseconds}}' \
+            --run-id "$RUN_ID"
 
   - action: aws:runShellScript
     name: RestoreAndVerify
@@ -803,11 +1095,28 @@ mainSteps:
         - |
           #!/bin/bash
           set -uo pipefail
+          # SSM Run Command sets SSM_COMMAND_ID to this experiment's command id, shared
+          # by all three steps of one run and unique across runs (verified live on a
+          # schemaVersion 2.2 document). It keys the state file so one run cannot read or
+          # unpause another's target. Fallback: parse the id from this script's own path
+          # (/var/lib/amazon/ssm/<instance>/document/orchestration/<command-id>/...).
+          RUN_ID="${SSM_COMMAND_ID:-}"
+          [ -z "$RUN_ID" ] && RUN_ID="$(printf '%s' "${BASH_SOURCE[0]:-$0}" | grep -oiE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -n1)"
+          [ -z "$RUN_ID" ] && RUN_ID="default"
+          if [ "$RUN_ID" = "default" ]; then echo "ERROR: could not determine the SSM command id for per-run state isolation; refusing to run."; exit 1; fi
           # Runs even when ValidatePrerequisites exits early (finallyStep). If the
           # helper script was never written there is nothing to restore.
           if [ ! -f /tmp/fis/ec_replication_stall.py ]; then
             echo "Helper script not present - ValidatePrerequisites stopped before writing it. Nothing to restore."
             exit 0
+          fi
+          # Never execute a helper that is not ours: a local user who pre-creates /tmp/fis
+          # (or the helper) as a symlink or under another uid must not get their script run
+          # as root through this finallyStep when ValidatePrerequisites refused the dir.
+          if [ -L /tmp/fis ] || [ ! -d /tmp/fis ] || [ "$(stat -c '%u' /tmp/fis)" != "$(id -u)" ] \
+             || [ -L /tmp/fis/ec_replication_stall.py ] \
+             || [ "$(stat -c '%u' /tmp/fis/ec_replication_stall.py)" != "$(id -u)" ]; then
+            echo "ERROR: /tmp/fis or its helper is not a current-user-owned, non-symlink path; refusing to execute it."; exit 1
           fi
           python3 /tmp/fis/ec_replication_stall.py restore \
             --replication-group-id '{{ReplicationGroupId}}' \
@@ -819,7 +1128,14 @@ mainSteps:
             --target-shard-id '{{TargetShardId}}' \
             --use-tls '{{UseTls}}' \
             --duty-cycle-percent '{{DutyCyclePercent}}' \
-            --cycle-period-ms '{{CyclePeriodMilliseconds}}'
+            --cycle-period-ms '{{CyclePeriodMilliseconds}}' \
+            --run-id "$RUN_ID"
           rc=$?
-          rm -f /tmp/fis/ec_replication_stall.py
+          # Remove the shared helper only when no run's state remains, so a
+          # concurrent run is not left without its helper script.
+          shopt -s nullglob
+          remaining=(/tmp/fis/ec_replication_stall_state.*.json)
+          if [ ${#remaining[@]} -eq 0 ]; then
+            rm -f /tmp/fis/ec_replication_stall.py
+          fi
           exit $rc
