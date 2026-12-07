@@ -5,7 +5,7 @@
             "Sid": "AllowSecretsManagerAccessForDatabasePassword",
             "Effect": "Allow",
             "Action": "secretsmanager:GetSecretValue",
-            "Resource": "<YOUR SECRET ARN>"
+            "Resource": "<YOUR DATABASE SECRET ARN>"
         },
         {
             "Sid": "AllowKMSDecryptForSecret",
