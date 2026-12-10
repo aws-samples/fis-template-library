@@ -239,6 +239,17 @@ mainSteps:
               echo "ERROR: $BASE must be a directory owned by root with mode 0700"
               exit 1
           fi
+          # Hold this run's lock until the load is running and its PID is recorded. A stop's table step takes the
+          # same lock to leave a marker, so a load command that the agent starts after that step never starts.
+          exec 9>>"$BASE/{{ automation:EXECUTION_ID }}.lock"
+          if ! flock -w 60 9; then
+              echo "ERROR: could not take this run's lock within 60 s; no load was started."
+              exit 1
+          fi
+          if [ -e "$BASE/{{ automation:EXECUTION_ID }}.stopped" ]; then
+              echo "The experiment was stopped before this load started, so no load was started."
+              exit 1
+          fi
           mkdir -m 0700 "$RUN_DIR"
 
           # Written before the load script: no cleanup.sh means the load never started.
@@ -299,7 +310,8 @@ mainSteps:
               echo "No load script in $RUN_DIR: the load never started, so there are no tables to drop."
               exit "$KILL_FAILED"
           fi
-          timeout "$PY_TIMEOUT" python3 "$SCRIPT" --cleanup \
+          # Unbuffered, so what the cleanup printed survives a kill by timeout.
+          timeout "$PY_TIMEOUT" python3 -u "$SCRIPT" --cleanup \
             "{{ DatabaseEngine }}" \
             "{{ DatabaseEndpoint }}" \
             "{{ DatabasePort }}" \
@@ -322,6 +334,7 @@ mainSteps:
           # Renamed when complete, so a cleanup that finds exhaust_io.py knows it is whole.
           cat > "$RUN_DIR/exhaust_io.py.tmp" << 'PYTHON_EOF'
           import re
+          import os
           import sys
           import time
           import json
@@ -335,6 +348,8 @@ mainSteps:
           # Longest timed phase the timeouts allow (PT110M); how long to wait for workers after it.
           MAX_DURATION_SECONDS = 6600
           JOIN_GRACE_SECONDS = 300
+          # Seed rows are built and inserted this many at a time, so a worker holds at most about 0.6 MB of them.
+          SEED_BATCH_ROWS = 50
           # Single braces: Systems Manager reads double braces as document parameters.
           ODBC_DRIVER = '{ODBC Driver 18 for SQL Server}'
           # PostgreSQL application_name of this run's workers, so cleanup can end only those sessions.
@@ -408,19 +423,21 @@ mainSteps:
                   for s in WORKER_SQL[engine]]
               ops_count = 0
               error_count = 0
+              seeded = 0
               conn = None
               try:
                   conn = _connect(engine, endpoint, port, dbname, user, password, RUN_APP_NAME)
                   conn.autocommit = True
                   cursor = conn.cursor()
 
-                  try:
-                      cursor.execute(create)
-                  except Exception:
-                      # Oracle's create was always best-effort; on the other engines a failed create fails the worker.
-                      if engine != 'oracle':
-                          raise
-                  cursor.executemany(insert, generate_seed_rows(seed_rows))
+                  # Oracle's create ignores only ORA-00955 (name already used), inside its own block. Any other
+                  # error fails the worker on every engine.
+                  cursor.execute(create)
+                  # Seed in batches, and stop when the duration ends: seeding counts against ExperimentDuration.
+                  while seeded < seed_rows and time.time() < end_time:
+                      batch = min(SEED_BATCH_ROWS, seed_rows - seeded)
+                      cursor.executemany(insert, generate_seed_rows(batch))
+                      seeded += batch
 
                   try:
                       while time.time() < end_time:
@@ -452,11 +469,11 @@ mainSteps:
                           pass
                       cursor.close()
 
-                  return {'ops': ops_count, 'errors': error_count}
+                  return {'ops': ops_count, 'errors': error_count, 'unseeded': seeded < seed_rows}
 
               except Exception as e:
                   print(f"Thread {thread_id} failed: {str(e)}", file=sys.stderr)
-                  return {'ops': ops_count, 'errors': error_count + 1}
+                  return {'ops': ops_count, 'errors': error_count + 1, 'unseeded': False}
               finally:
                   if conn:
                       conn.close()
@@ -508,7 +525,8 @@ mainSteps:
               return '"' + name.replace('"', '""') + '"'
 
           def _set_cleanup_timeouts(engine, cur):
-              # A DROP that can't get its lock fails in seconds. A failure to set this fails the cleanup.
+              # A DROP that can't get its lock fails in seconds, or at once on Oracle, which doesn't end the killed
+              # load's sessions: their tables are retried on the next pass. A failure to set this fails the cleanup.
               if engine == 'postgres':
                   cur.execute("SET lock_timeout = '3s'")
                   cur.execute("SET statement_timeout = '8s'")
@@ -518,7 +536,7 @@ mainSteps:
               elif engine == 'sqlserver':
                   cur.execute("SET LOCK_TIMEOUT 3000")
               elif engine == 'oracle':
-                  cur.execute("ALTER SESSION SET DDL_LOCK_TIMEOUT = 3")
+                  cur.execute("ALTER SESSION SET DDL_LOCK_TIMEOUT = 0")
 
           def _end_own_sessions(engine, cur, app_name):
               # A killed client's statement can keep running, and keep its lock, until the server next writes to
@@ -537,16 +555,52 @@ mainSteps:
                   cur.execute("SELECT HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE')")
                   if cur.fetchone()[0] != 1:
                       raise RuntimeError('this user lacks VIEW SERVER STATE, so the sessions of this run were not ended')
-                  cur.execute("SELECT r.session_id FROM sys.dm_exec_requests r JOIN sys.dm_exec_sessions s ON "
-                              "s.session_id = r.session_id CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t WHERE "
-                              "r.session_id <> @@SPID AND s.login_name = SUSER_SNAME() AND t.text LIKE ? AND "
-                              "LTRIM(t.text) NOT LIKE 'DROP%'", ('%' + app_name.replace('_', '[_]') + '[_]%',))
+                  # SQL Server frees a session_id the instant its session ends and can reuse it at once, so a bare
+                  # KILL of an id listed a moment earlier may hit an unrelated session. Read each session's login_time
+                  # and KILL inside one guarded statement that fires only if a session with the same id, login_time
+                  # and login is still live at the check. That narrows the race to the gap between the check and the
+                  # KILL within one statement; a reused id or an already-ended session is then not killed.
+                  cur.execute("SELECT r.session_id, s.login_time FROM sys.dm_exec_requests r JOIN "
+                              "sys.dm_exec_sessions s ON s.session_id = r.session_id CROSS APPLY "
+                              "sys.dm_exec_sql_text(r.sql_handle) t WHERE r.session_id <> @@SPID AND "
+                              "s.login_name = SUSER_SNAME() AND t.text LIKE ? AND LTRIM(t.text) NOT LIKE 'DROP%'",
+                              ('%' + app_name.replace('_', '[_]') + '[_]%',))
+                  rows = cur.fetchall()
+                  ended, failed = 0, None
+                  for sid, login_time in rows:
+                      try:
+                          # CONVERT(datetime, ?) matches login_time's type: a datetime2 parameter would not compare
+                          # equal to the datetime column under compatibility level 130 or later.
+                          cur.execute("SET NOCOUNT ON; DECLARE @k int = 0; IF EXISTS (SELECT 1 FROM "
+                                      "sys.dm_exec_sessions WHERE session_id = ? AND login_time = CONVERT(datetime, ?) "
+                                      "AND login_name = SUSER_SNAME()) BEGIN EXEC('KILL %d'); SET @k = 1; END; "
+                                      "SELECT @k" % int(sid), (int(sid), login_time))
+                          ended += int(cur.fetchone()[0])
+                      except Exception as e:
+                          # A session that ended between the check and the KILL is not a failure (SQL Server 6106).
+                          # Any other error is raised once every listed session has been tried.
+                          if 'is not an active process ID' not in str(e) and '(6106)' not in str(e):
+                              failed = failed or e
+                  if failed is not None:
+                      raise RuntimeError(f'ended {ended} of {len(rows)} listed sessions of this run: {failed}')
+                  return ended
               else:
                   return 0
               ids = [int(r[0]) for r in cur.fetchall()]
+              ended, failed = 0, None
               for i in ids:
-                  cur.execute('KILL %d' % i)
-              return len(ids)
+                  try:
+                      cur.execute('KILL %d' % i)
+                      ended += 1
+                  except Exception as e:
+                      # A session that ended on its own after the listing is not a failure (MySQL 1094, SQL
+                      # Server 6106). Any other error is raised once every listed session has been tried.
+                      text = str(e)
+                      if 'Unknown thread id' not in text and 'is not an active process ID' not in text:
+                          failed = failed or e
+              if failed is not None:
+                  raise RuntimeError(f'ended {ended} of {len(ids)} listed sessions of this run: {failed}')
+              return ended
 
           def _list_tables(engine, cur, dbname, exec_suffix):
               if engine == 'postgres':
@@ -577,7 +631,22 @@ mainSteps:
           def cleanup_tables(engine, endpoint, port, dbname, user, password, exec_suffix, deadline):
               """Drop every table this execution created (fis_io_<exec_suffix>_*), retrying until the deadline, and
               return how many drops succeeded and which tables are still there, from a final catalog query."""
-              conn = _connect(engine, endpoint, port, dbname, user, password, 'fis_io_cleanup_' + exec_suffix)
+              # The killed load's sessions can hold every connection slot for a few seconds, so retry a failed
+              # connection every 2 s, for up to 45 s and until 14 s before the deadline. Refusals at the connection
+              # limit come back at once; a connect that hangs is bounded by the driver's own timeout.
+              retry_until = min(deadline - 14, time.time() + 45)
+              warned = None
+              while True:
+                  try:
+                      conn = _connect(engine, endpoint, port, dbname, user, password, 'fis_io_cleanup_' + exec_suffix)
+                      break
+                  except Exception as e:
+                      if time.time() > retry_until:
+                          raise
+                      if str(e) != warned:
+                          warned = str(e)
+                          print(f"WARNING: could not connect to the database, retrying: {str(e).strip()[:200]}")
+                      time.sleep(2)
               conn.autocommit = True
               cur = conn.cursor()
               dropped = 0
@@ -634,13 +703,15 @@ mainSteps:
                   print(f"Tables matching {pattern} may remain in database {dbname}. "
                         "Drop them by hand as the README's Stop Conditions section describes.")
                   sys.exit(1)
-              print(json.dumps(out))
+              # The count comes first: Systems Manager cuts a step's failure message at 1,024 characters.
               print(f"Dropped {out['dropped']} table(s); {len(out['remaining'])} of this run's tables remain")
               if out['remaining']:
                   print("ERROR: these tables remain in database " + dbname + " and must be dropped by hand: " +
                         ', '.join(out['remaining']))
                   for name, err in out['errors'].items():
                       print(f"  {name}: {err}")
+              print(json.dumps(out))
+              if out['remaining']:
                   sys.exit(1)
 
           def main():
@@ -658,6 +729,12 @@ mainSteps:
               execution_id = sys.argv[11]
               seed_rows = int(sys.argv[12])
               min_active_percent = float(sys.argv[13])
+
+              # A stop's table step writes this marker before it looks for the load. This check runs once this
+              # process exists, so either that step finds this process or this process finds the marker.
+              if os.path.exists('/var/lib/fis-database-io-exhaustion/' + execution_id + '.stopped'):
+                  print("The experiment was stopped before this load started, so no load was started.")
+                  sys.exit(1)
 
               experiment_duration = parse_iso8601_duration(experiment_duration_iso)
               if experiment_duration <= 0 or experiment_duration > MAX_DURATION_SECONDS:
@@ -699,6 +776,9 @@ mainSteps:
               print(f"Launching {worker_threads} I/O worker threads...")
 
               for i in range(worker_threads):
+                  # No worker starts after the duration ends, so the duration bounds the load.
+                  if time.time() >= end_time:
+                      break
                   table_name = f"fis_io_{exec_suffix}_{i + 1}"
 
                   def run_worker(idx=i, tbl=table_name):
@@ -714,7 +794,12 @@ mainSteps:
                   if (i + 1) % 10 == 0:
                       print(f"Progress: {i + 1}/{worker_threads} workers launched")
 
-              print(f"All {worker_threads} workers launched, generating I/O load...")
+              started = len(threads)
+              if started < worker_threads:
+                  print(f"The duration ended after {started} of {worker_threads} workers had started; "
+                        "no more were started.")
+              else:
+                  print(f"All {worker_threads} workers launched, generating I/O load...")
               print(f"Experiment will run for {experiment_duration} seconds")
 
               # Bounded wait: a hung worker fails the run instead of holding the step to its timeout.
@@ -726,9 +811,12 @@ mainSteps:
               total_ops = sum(r['ops'] for r in results if r)
               total_errors = sum(r['errors'] for r in results if r)
               active_workers = sum(1 for r in results if r and r['ops'] > 0)
+              unseeded_workers = sum(1 for r in results if r and r['unseeded'])
               active_percent = (active_workers / worker_threads * 100) if worker_threads else 0
 
               print("=== I/O Exhaustion Test Complete ===")
+              print(f"Workers started: {started}/{worker_threads}")
+              print(f"Workers that hadn't finished seeding when the duration ended: {unseeded_workers}")
               print(f"Active workers: {active_workers}/{worker_threads} ({active_percent:.1f}%)")
               print(f"Total I/O operations: {total_ops}")
               print(f"Total operation errors: {total_errors}")
@@ -739,6 +827,8 @@ mainSteps:
               fault_injected = total_ops > 0 and active_percent >= min_active_percent and hung_workers == 0
 
               result = {
+                  "StartedWorkers": started,
+                  "SeedingUnfinished": unseeded_workers,
                   "ActiveWorkers": active_workers,
                   "TotalWorkers": worker_threads,
                   "TotalIOOperations": total_ops,
@@ -757,6 +847,10 @@ mainSteps:
               if not fault_injected:
                   print(f"ERROR: Fault was not reliably injected - {active_percent:.1f}% of workers were active "
                         f"(minimum required: {min_active_percent}%) and {total_ops} I/O operations were recorded.")
+                  if unseeded_workers or started < worker_threads:
+                      print(f"{worker_threads - started} worker(s) never started and {unseeded_workers} hadn't finished "
+                            "seeding when the duration ended. Starting and seeding the workers count against "
+                            "ExperimentDuration: lower WorkerThreads or SeedRowCount, or raise ExperimentDuration.")
                   sys.exit(1)
 
           if __name__ == '__main__':
@@ -781,13 +875,22 @@ mainSteps:
             "{{ global:REGION }}" \
             "{{ automation:EXECUTION_ID }}" \
             "{{ SeedRowCount }}" \
-            "{{ MinActiveWorkerPercentage }}" &
+            "{{ MinActiveWorkerPercentage }}" 9>&- &
           LOAD_PID=$!
           LOAD_START=$(awk '{sub(/.*\) /, ""); print $20}' "/proc/$LOAD_PID/stat" 2>/dev/null || true)
           echo "$LOAD_PID $LOAD_START" > "$RUN_DIR/load.pid"
+          exec 9>&-
           set +e
           wait "$LOAD_PID"
-          exit $?
+          RC=$?
+          # The cleanup steps need less than 10 minutes. If Systems Manager skips them, the instance terminates
+          # itself then, not at the 200-minute expiry. This asks logind directly, so a failed request schedules nothing,
+          # and timeout bounds it to 6 s (busctl's own timeout doesn't cover connecting to the bus).
+          timeout -k 1 5 busctl --timeout=4 call org.freedesktop.login1 /org/freedesktop/login1 \
+              org.freedesktop.login1.Manager ScheduleShutdown st poweroff "$(( ($(date +%s) + 600) * 1000000 ))" \
+              >/dev/null 2>&1 || echo "WARNING: could not schedule the instance's shutdown in 10 minutes."
+          exit $RC
+
 
   - name: CleanupTables
     # Normal and failure path: no cancel window applies, so the drop retries for up to 180 s.
@@ -807,6 +910,11 @@ mainSteps:
         commands:
         - |
           #!/bin/bash
+          # If Systems Manager skips the step after this one, the instance terminates itself in 10 minutes. This asks
+          # logind directly, so a failed request schedules nothing, and timeout bounds it to 6 s.
+          timeout -k 1 5 busctl --timeout=4 call org.freedesktop.login1 /org/freedesktop/login1 \
+              org.freedesktop.login1.Manager ScheduleShutdown st poweroff "$(( ($(date +%s) + 600) * 1000000 ))" \
+              >/dev/null 2>&1 || echo "WARNING: could not schedule the instance's shutdown in 10 minutes."
           # Run this run's own cleanup script, which ExhaustDatabaseIO wrote before it started the load.
           BASE=/var/lib/fis-database-io-exhaustion
           RUN_DIR="$BASE/{{ automation:EXECUTION_ID }}"
@@ -821,6 +929,7 @@ mainSteps:
               fi
           done
           exec bash "$RUN_DIR/cleanup.sh" 10 180 200
+
 
   - name: CleanupInfrastructure
     # Normal and failure path: terminate this run's load generator, within a 120 s deadline.
@@ -926,9 +1035,29 @@ mainSteps:
         commands:
         - |
           #!/bin/bash
-          # Run this run's own cleanup script, which ExhaustDatabaseIO wrote before it started the load.
+          umask 077
           BASE=/var/lib/fis-database-io-exhaustion
           RUN_DIR="$BASE/{{ automation:EXECUTION_ID }}"
+          # Mark this run stopped, under the lock the load step holds while it starts the load, so a load the agent
+          # hasn't started yet never starts. The load step creates the same directory the same way.
+          if [ ! -e "$BASE" ]; then
+              mkdir -m 0700 "$BASE" || true
+          fi
+          if [ -L "$BASE" ] || [ ! -d "$BASE" ] || [ "$(stat -c '%u %a' "$BASE")" != "0 700" ]; then
+              echo "ERROR: $BASE must be a directory owned by root with mode 0700; not running the cleanup."
+              exit 1
+          fi
+          exec 9>>"$BASE/{{ automation:EXECUTION_ID }}.lock"
+          flock -w 2 9 || echo "WARNING: could not take this run's lock within 2 s; the load checks the marker itself, so marking the run stopped anyway."
+          : > "$BASE/{{ automation:EXECUTION_ID }}.stopped"
+          exec 9>&-
+          # If Systems Manager skips the step after this one, the instance terminates itself in 10 minutes. This asks
+          # logind directly, so a failed request schedules nothing. It runs in the background, bounded to 6 s, so a
+          # slow D-Bus can't delay the cleanup below.
+          { timeout -k 1 5 busctl --timeout=4 call org.freedesktop.login1 /org/freedesktop/login1 \
+              org.freedesktop.login1.Manager ScheduleShutdown st poweroff "$(( ($(date +%s) + 600) * 1000000 ))" \
+              >/dev/null 2>&1 || echo "WARNING: could not schedule the instance's shutdown in 10 minutes."; } &
+          # Run this run's own cleanup script, which ExhaustDatabaseIO wrote before it started the load.
           if [ ! -f "$RUN_DIR/cleanup.sh" ]; then
               echo "No cleanup script in $RUN_DIR: the load never started on this instance, so there is nothing to stop or drop."
               exit 0
@@ -940,6 +1069,7 @@ mainSteps:
               fi
           done
           exec bash "$RUN_DIR/cleanup.sh" 2 25 30
+
 
   - name: CleanupInfrastructureOnCancel
     # Stop path: the same cleanup, held to 60 s.
