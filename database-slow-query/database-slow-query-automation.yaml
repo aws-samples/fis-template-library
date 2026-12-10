@@ -1,0 +1,1244 @@
+schemaVersion: '0.3'
+description: 'Run deliberately long-running database queries so long-running-query monitoring and alarms can be validated'
+assumeRole: 'arn:aws:iam::{{ global:ACCOUNT_ID }}:role/DatabaseSlowQuery-SSM-Automation-Role'
+
+# Longest path 120 + 300 + 300 + 980 + 12,540 + 320 + 180 = 14,740 s <= maxDuration PT250M (15,000 s).
+# runCommand: delivery TimeoutSeconds + executionTimeout + 20 <= timeoutSeconds, except + 10 on StopQueriesOnCancel
+#   (its delivery is at the 30 s minimum). ExecuteSlowQueries: lock 60 + start-up 5 + setup 240
+#   + stagger 10 + window and cpu bound 11,640 (ED + QD <= 10,800, +5% of planned, +30, +10% of QD)
+#   + grace 300 + 15 + logind 6 = 12,276 <= 12,400.
+# Cancel path: StopQueriesOnCancel 70 + CleanupInfrastructureOnCancel 45 = 115 s of the 2-minute window.
+
+parameters:
+  DatabaseEngine:
+    type: String
+    description: 'Database engine type'
+    default: 'postgres'
+    allowedValues: [postgres, mysql, sqlserver, oracle]
+  DatabaseEndpoint:
+    type: String
+    allowedPattern: '^[A-Za-z0-9.-]{1,253}$'
+    description: 'Endpoint of one RDS DB instance (writer or reader), or a cluster writer endpoint; not a reader, custom or proxy endpoint. Its instance or cluster must be tagged FIS-Ready=True.'
+  DatabasePort:
+    type: String
+    allowedPattern: '^[0-9]{1,5}$'
+    description: 'Database port number; must be the port of the database DatabaseEndpoint names'
+    default: '5432'
+  DatabaseName:
+    type: String
+    allowedPattern: '^[A-Za-z0-9_.-]{1,128}$'
+    description: 'Database name to connect to, or service name for Oracle'
+    default: 'postgres'
+  DatabaseUser:
+    type: String
+    allowedPattern: '^[A-Za-z0-9_.@-]{1,128}$'
+    description: 'Database username; it must be able to list and end its own sessions (see README)'
+    default: 'postgres'
+  DatabasePasswordSecretArn:
+    type: String
+    allowedPattern: '^arn:aws(-[a-z]+)*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@!-]{1,512}$'
+    description: 'ARN of the Secrets Manager secret with the database password'
+  QueryPattern:
+    type: String
+    description: 'realistic = scan then wait (recommended); sleep = wait only; cpu = CPU-bound work. See README.'
+    default: 'realistic'
+    allowedValues: [realistic, sleep, cpu]
+  QueryDuration:
+    type: String
+    allowedPattern: '^PT([0-9]+H)?([0-9]+M)?([0-9]+S)?$'
+    description: 'How long each query runs, ISO8601 PT (e.g. PT15M); at least LongQueryThresholdSeconds + 10s, at most ExperimentDuration.'
+    default: 'PT15M'
+  ExperimentDuration:
+    type: String
+    allowedPattern: '^PT([0-9]+H)?([0-9]+M)?([0-9]+S)?$'
+    description: 'Each worker runs floor(ExperimentDuration / QueryDuration) queries back to back. ExperimentDuration + QueryDuration <= PT3H (room for replacement queries).'
+    default: 'PT15M'
+  ConcurrentQueries:
+    type: String
+    description: 'Number of workers, each running its queries on its own connection (1-50)'
+    default: '3'
+    allowedPattern: '^([1-9]|[1-4][0-9]|50)$'
+  LongQueryThresholdSeconds:
+    type: String
+    description: 'The experiment''s own session-view reporting threshold in seconds, not your alarm threshold.'
+    default: '60'
+    allowedPattern: '^[1-9][0-9]{0,4}$'
+  CpuWorkUnits:
+    type: String
+    description: 'Largest CPU burn unit for cpu (calibration grows toward ~0.5s per unit); at most 100000 on PostgreSQL, 1000000 otherwise.'
+    default: '100000'
+    allowedPattern: '^([1-9][0-9]{0,5}|1000000)$'
+  ScanRowCount:
+    type: String
+    description: 'Rows in the generated row source realistic scans (100-1000000). Ignored for other patterns and on MySQL.'
+    default: '500000'
+    allowedPattern: '^([1-9][0-9]{2,5}|1000000)$'
+  SubnetId:
+    type: String
+    allowedPattern: '^subnet-[0-9a-f]{8,17}$'
+    description: 'Subnet for the query driver; see README Prerequisites for the routes it needs.'
+  LoadGeneratorSecurityGroupId:
+    type: String
+    allowedPattern: '^sg-[0-9a-f]{8,17}$'
+    description: 'The query driver security group you created (tagged FIS-Experiment=DatabaseSlowQuery); see README Prerequisites.'
+  InstanceType:
+    type: String
+    allowedPattern: '^[a-z0-9-]+\.[a-z0-9]+$'
+    description: 'EC2 instance type, x86_64 only'
+    default: 't3.small'
+  LatestAmiId:
+    type: String
+    description: 'Amazon Linux 2023 AMI ID'
+    default: '{{ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+    allowedPattern: '^(ami-[0-9a-f]{8,17}|\{\{ ?ssm:[A-Za-z0-9/._-]+ ?\}\})$'
+
+mainSteps:
+- name: CheckTargets
+  action: 'aws:executeScript'
+  timeoutSeconds: 120
+  isCritical: true
+  onFailure: 'Abort'
+  onCancel: 'Abort'
+  inputs:
+    Runtime: python3.11
+    Handler: check
+    Script: |
+      import re, boto3
+      from botocore.config import Config
+
+      ENGINES = {'postgres': ('postgres', 'aurora-postgresql'), 'mysql': ('mysql', 'aurora-mysql'),
+          'sqlserver': ('sqlserver',), 'oracle': ('oracle',)}
+      CPU_UNITS_CEILING = {'postgres': 100000, 'mysql': 1000000, 'sqlserver': 1000000, 'oracle': 1000000}
+
+      def ready(tags):
+        return any(t.get('Key') == 'FIS-Ready' and t.get('Value') == 'True' for t in tags or [])
+
+      def dur(s):
+        m = re.match(r'^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$', s)
+        if not m or s == 'PT':
+          raise Exception('%s is not an ISO 8601 PT duration' % s)
+        h, mi, se = (int(x or 0) for x in m.groups())
+        return h * 3600 + mi * 60 + se
+
+      def check(events, context):
+        engine = events['Engine']
+        qd, ed = dur(events['QueryDuration']), dur(events['ExperimentDuration'])
+        thr = int(events['LongQueryThresholdSeconds'])
+        if not 0 < ed or ed + qd > 10800:
+          raise Exception('ExperimentDuration must be more than 0, and ExperimentDuration + QueryDuration at most PT3H')
+        if qd < thr + 10:
+          raise Exception('QueryDuration (%ds) must be at least LongQueryThresholdSeconds + 10 (%ds)' % (qd, thr + 10))
+        if qd > ed:
+          raise Exception('QueryDuration (%ds) must not exceed ExperimentDuration (%ds)' % (qd, ed))
+        if not 1 <= int(events['ConcurrentQueries']) <= 50:
+          raise Exception('ConcurrentQueries must be between 1 and 50')
+        if not 1 <= int(events['CpuWorkUnits']) <= CPU_UNITS_CEILING[engine]:
+          raise Exception('CpuWorkUnits must be between 1 and %d for %s' % (CPU_UNITS_CEILING[engine], engine))
+        ep, port = events['Endpoint'].lower().rstrip('.'), int(events['Port'])
+        rds = boto3.client('rds', config=Config(connect_timeout=5, read_timeout=10, retries={'max_attempts': 3, 'mode': 'standard'}))
+        hits, cluster_tags = [], {}
+        for page in rds.get_paginator('describe_db_clusters').paginate():
+          for d in page['DBClusters']:
+            cluster_tags[d['DBClusterIdentifier']] = d.get('TagList')
+            if ep == (d.get('Endpoint') or '').lower():
+              hits.append((d['DBClusterArn'], d.get('TagList'), None, d.get('Port'), d.get('Engine')))
+            elif ep in [x.lower() for x in [d.get('ReaderEndpoint')] + (d.get('CustomEndpoints') or []) if x]:
+              raise Exception('%s is a reader or custom endpoint of %s; use the writer endpoint or one instance '
+                  'endpoint' % (ep, d['DBClusterArn']))
+        for page in rds.get_paginator('describe_db_instances').paginate():
+          for d in page['DBInstances']:
+            e = d.get('Endpoint') or {}
+            if (e.get('Address') or '').lower() == ep:
+              hits.append((d['DBInstanceArn'], d.get('TagList'), d.get('DBClusterIdentifier'), e.get('Port'), d.get('Engine')))
+        if len(hits) != 1:
+          raise Exception('Endpoint %s matches %d RDS instances or cluster writer endpoints here, not 1; a non-RDS '
+              'endpoint is not supported (nor an RDS Proxy).' % (ep, len(hits)))
+        arn, tags, cluster_id, p, eng = hits[0]
+        if not any(eng == x or (eng or '').startswith(x + '-') for x in ENGINES[engine]):
+          raise Exception('%s runs engine %s, not one DatabaseEngine %s supports' % (arn, eng, engine))
+        if not (ready(tags) or (cluster_id is not None and ready(cluster_tags.get(cluster_id)))):
+          raise Exception('%s does not have the tag FIS-Ready=True (on it or its cluster)' % arn)
+        if p is not None and p != port:
+          raise Exception('DatabasePort %d is not the port of %s (%s)' % (port, arn, p))
+        print('Target %s is FIS-Ready' % arn)
+    InputPayload:
+      Engine: '{{ DatabaseEngine }}'
+      Endpoint: '{{ DatabaseEndpoint }}'
+      Port: '{{ DatabasePort }}'
+      QueryDuration: '{{ QueryDuration }}'
+      ExperimentDuration: '{{ ExperimentDuration }}'
+      LongQueryThresholdSeconds: '{{ LongQueryThresholdSeconds }}'
+      ConcurrentQueries: '{{ ConcurrentQueries }}'
+      CpuWorkUnits: '{{ CpuWorkUnits }}'
+
+- name: LaunchLoadGenerator
+  action: 'aws:runInstances'
+  timeoutSeconds: 300
+  isCritical: true
+  onFailure: 'step:CleanupInfrastructure'
+  onCancel: 'step:CleanupInfrastructureOnCancel'
+  inputs:
+    ImageId: '{{ LatestAmiId }}'
+    InstanceType: '{{ InstanceType }}'
+    MinInstanceCount: 1
+    MaxInstanceCount: 1
+    ClientToken: '{{ automation:EXECUTION_ID }}'
+    InstanceInitiatedShutdownBehavior: 'terminate'
+    # From boot: '#!/bin/bash' + 'shutdown -h +35' (covers launch, agent wait, install).
+    UserData: 'IyEvYmluL2Jhc2gKc2h1dGRvd24gLWggKzM1Cg=='
+    SubnetId: '{{ SubnetId }}'
+    SecurityGroupIds:
+    - '{{ LoadGeneratorSecurityGroupId }}'
+    IamInstanceProfileName: 'DatabaseSlowQuery-Instance-Profile'
+    MetadataOptions:
+      HttpTokens: 'required'
+      HttpEndpoint: 'enabled'
+    TagSpecifications:
+    - ResourceType: 'instance'
+      Tags:
+      - {Key: 'Name', Value: 'FIS-SlowQuery-LoadGenerator'}
+      - {Key: 'FIS-Experiment', Value: 'DatabaseSlowQuery'}
+      - {Key: 'AutoCleanup', Value: 'true'}
+      - {Key: 'ManagedBy', Value: 'FIS-SSM-Automation'}
+  outputs:
+  - Name: InstanceId
+    Selector: '$.InstanceIds[0]'
+    Type: String
+
+- name: WaitForSSMAgent
+  action: 'aws:waitForAwsResourceProperty'
+  timeoutSeconds: 300
+  isCritical: true
+  onFailure: 'step:CleanupInfrastructure'
+  onCancel: 'step:CleanupInfrastructureOnCancel'
+  inputs:
+    Service: ssm
+    Api: DescribeInstanceInformation
+    InstanceInformationFilterList:
+    - key: InstanceIds
+      valueSet:
+      - '{{ LaunchLoadGenerator.InstanceId }}'
+    PropertySelector: '$.InstanceInformationList[0].PingStatus'
+    DesiredValues:
+    - Online
+
+- name: InstallDatabaseClient
+  action: 'aws:runCommand'
+  timeoutSeconds: 980
+  isCritical: true
+  onFailure: 'step:CleanupInfrastructure'
+  onCancel: 'step:CleanupInfrastructureOnCancel'
+  inputs:
+    DocumentName: 'AWS-RunShellScript'
+    InstanceIds:
+    - '{{ LaunchLoadGenerator.InstanceId }}'
+    TimeoutSeconds: 120
+    Parameters:
+      executionTimeout: '840'
+      commands:
+      - |
+        #!/bin/bash
+        set -eo pipefail
+        ENGINE="{{ DatabaseEngine }}"
+        if [ "$ENGINE" = "postgres" ]; then
+          dnf install -y postgresql15 python3-pip
+          pip3 install psycopg2-binary==2.9.10 boto3==1.35.99
+        elif [ "$ENGINE" = "mysql" ]; then
+          dnf install -y mariadb105 python3-pip
+          pip3 install mysql-connector-python==9.2.0 boto3==1.35.99
+        elif [ "$ENGINE" = "sqlserver" ]; then
+          curl https://packages.microsoft.com/config/rhel/9/prod.repo | tee /etc/yum.repos.d/mssql-release.repo
+          ACCEPT_EULA=Y dnf install -y mssql-tools18 unixODBC-devel python3-pip
+          pip3 install pyodbc==5.2.0 boto3==1.35.99
+        elif [ "$ENGINE" = "oracle" ]; then
+          dnf install -y python3-pip libaio
+          dnf install -y https://download.oracle.com/otn_software/linux/instantclient/2340000/oracle-instantclient-basic-23.4.0.24.05-1.el9.x86_64.rpm
+          pip3 install oracledb==2.5.1 boto3==1.35.99
+        else
+          echo "Unsupported database engine: $ENGINE"; exit 1
+        fi
+
+- name: ExecuteSlowQueries
+  action: 'aws:runCommand'
+  timeoutSeconds: 12540
+  isCritical: true
+  onFailure: 'step:TerminateQueries'
+  onCancel: 'step:StopQueriesOnCancel'
+  inputs:
+    DocumentName: 'AWS-RunShellScript'
+    InstanceIds:
+    - '{{ LaunchLoadGenerator.InstanceId }}'
+    TimeoutSeconds: 120
+    Parameters:
+      executionTimeout: '12400'
+      commands:
+      - |
+        #!/bin/bash
+        set -euo pipefail
+        umask 077
+        BASE=/var/lib/fis-database-slow-query
+        RUN_DIR="$BASE/{{ automation:EXECUTION_ID }}"
+        if [ ! -e "$BASE" ]; then mkdir -m 0700 "$BASE"; fi
+        if [ -L "$BASE" ] || [ ! -d "$BASE" ] || [ "$(stat -c '%u %a' "$BASE")" != "0 700" ]; then
+          echo "ERROR: $BASE must be a directory owned by root with mode 0700"; exit 1
+        fi
+        exec 9>>"$BASE/{{ automation:EXECUTION_ID }}.lock"
+        if ! flock -w 60 9; then echo "ERROR: lock not taken in 60s; no load started."; exit 1; fi
+        if [ -e "$BASE/{{ automation:EXECUTION_ID }}.stopped" ]; then
+          echo "Experiment stopped before load started; no load started."; exit 1
+        fi
+        mkdir -m 0700 "$RUN_DIR"
+
+        cat > "$RUN_DIR/cleanup.sh" << 'CLEANUP_EOF'
+        set -uo pipefail
+        TERM_WAIT=$1; DEADLINE=$2; PY_TIMEOUT=$3
+        BASE=/var/lib/fis-database-slow-query
+        RUN_DIR="$BASE/{{ automation:EXECUTION_ID }}"; SCRIPT="$RUN_DIR/slow_query.py"
+        start_time() { awk '{sub(/.*\) /, ""); print $20}' "/proc/$1/stat" 2>/dev/null; }
+        load_pids() {
+          {
+            if [ -f "$RUN_DIR/load.pid" ]; then
+              read -r rec_pid rec_start < "$RUN_DIR/load.pid" || true
+              if [ -n "${rec_pid:-}" ] && [ -n "${rec_start:-}" ] && [ "$(start_time "$rec_pid")" = "$rec_start" ]; then
+                echo "$rec_pid"
+              fi
+            fi
+            for p in /proc/[0-9]*; do
+              ARGS=()
+              mapfile -d '' -t ARGS 2>/dev/null < "$p/cmdline" || continue
+              # Load is python3 -u <script> ...; cleanup passes --cleanup.
+              if [ "${#ARGS[@]}" -ge 3 ] && [ "${ARGS[1]}" = "-u" ] && [ "${ARGS[2]}" = "$SCRIPT" ] && [ "${ARGS[3]:-}" != "--cleanup" ]; then
+                echo "${p#/proc/}"
+              fi
+            done
+          } | sort -u
+        }
+        KILL_FAILED=0
+        PIDS=$(load_pids)
+        if [ -n "$PIDS" ]; then
+          echo "Stopping this run's load process: $PIDS"
+          kill -TERM $PIDS || true
+          for _ in $(seq 1 "$TERM_WAIT"); do [ -z "$(load_pids)" ] && break; sleep 1; done
+          PIDS=$(load_pids)
+          if [ -n "$PIDS" ]; then kill -KILL $PIDS || true; sleep 1; fi
+          if [ -n "$(load_pids)" ]; then echo "ERROR: load process still running after SIGKILL: $(load_pids)"; KILL_FAILED=1; fi
+        else
+          echo "No load process running."
+        fi
+        if [ ! -f "$SCRIPT" ]; then echo "No load script in $RUN_DIR: nothing to end."; exit "$KILL_FAILED"; fi
+        timeout "$PY_TIMEOUT" python3 -u "$SCRIPT" --cleanup \
+         "{{ DatabaseEngine }}" "{{ DatabaseEndpoint }}" "{{ DatabasePort }}" "{{ DatabaseName }}" \
+         "{{ DatabaseUser }}" "{{ DatabasePasswordSecretArn }}" "{{ global:REGION }}" \
+         "{{ automation:EXECUTION_ID }}" "$DEADLINE"
+        RC=$?
+        if [ "$RC" -eq 124 ]; then echo "ERROR: cleanup timed out after ${PY_TIMEOUT}s; sessions with the marker above may remain."; fi
+        if [ "$RC" -ne 0 ]; then exit "$RC"; fi
+        exit "$KILL_FAILED"
+        CLEANUP_EOF
+
+        cat > "$RUN_DIR/slow_query.py.tmp" << 'PYTHON_EOF'
+        import re, os, sys, json, time, threading, subprocess
+        import boto3
+        from botocore.config import Config
+
+        MAX_LOAD_SECONDS = 10800  # ExperimentDuration + QueryDuration (PT3H)
+        SETUP_LIMIT_SECONDS = 240  # secret, probe, permission check, calibration
+        JOIN_GRACE_SECONDS = 300  # past the load's end and cpu bound, for a query that overran
+        OVERRUN_FRACTION = 0.05  # per planned query, for scan time and cpu calibration error
+        CPU_BOUND = 1.1  # a cpu query is ended at this x QueryDuration, and counts
+        CPU_FILL = 1.05  # cpu calibration aims at this x QueryDuration
+        RECONNECT_SLACK_SECONDS = 30  # longest gap from a worker's start or between its queries
+        OBSERVER_INTERVAL_SECONDS = 10
+        MIN_BURN_UNIT_SECONDS = 0.5
+        CALIBRATION_ITERATIONS = 4
+        CALIBRATION_START_UNITS = 1000
+        COUNTED_FRACTION = 0.95  # a counted query ran >= this share of QueryDuration, ended cleanly
+        FAST_FAILS = 3  # queries in a row failing within 2 s stop the run
+        DETAIL_CHARS = 3000  # per-query detail; the output stays under 20,000 characters
+        CPU_ENGINES = ('postgres', 'mysql', 'oracle')  # calibrated; SQL Server's cpu is a time loop
+        STOPPED = '/var/lib/fis-database-slow-query/%s.stopped'
+        # Oracle: CONNECT BY capped at 1,000 levels (ORA-30009); cross join gives up to 1e6 rows.
+        ORA_MAX_ROWS = 1000000
+        ORA_ROWS = ('(SELECT ROWNUM AS %s FROM (SELECT 1 FROM dual CONNECT BY LEVEL <= 1000), '
+            '(SELECT 1 FROM dual CONNECT BY LEVEL <= 1000) WHERE ROWNUM <= %d)')
+        # Generated, never a named table (an owner could make it a code-running view); pg_catalog-qualified.
+        SYNTHETIC_SOURCE = {
+            'postgres':  '(SELECT pg_catalog.md5(n::text) AS v FROM pg_catalog.generate_series(1, %d) n)',
+            'mysql':     '(SELECT COLUMN_NAME AS v FROM information_schema.COLUMNS)',
+            'sqlserver': '(SELECT TOP (%d) a.name AS v FROM sys.all_objects a CROSS JOIN sys.all_objects b)',
+            'oracle':    ORA_ROWS.replace('%s', 'v', 1),
+            }
+        ORACLE_CAPS = {'sql_sleep': False, 'init': False}
+        PG_LIKE = (" OPERATOR(pg_catalog.~~) %s AND application_name OPERATOR(pg_catalog.!~~) '%%-cleanup' "
+            "AND pid OPERATOR(pg_catalog.<>) pg_catalog.pg_backend_pid()")
+        # MySQL: sessions by program_name attr (this account), never statement text; own id returned too.
+        MYSQL_SESSIONS = ("SELECT p.ID, p.TIME, p.COMMAND, CONNECTION_ID(), a.ATTR_VALUE FROM "
+            "information_schema.PROCESSLIST p JOIN performance_schema.session_account_connect_attrs a ON "
+            "a.PROCESSLIST_ID = p.ID WHERE a.ATTR_NAME = 'program_name' AND a.ATTR_VALUE LIKE %s")
+
+        def utc(t, fmt='%Y-%m-%dT%H:%M:%SZ'):
+          return time.strftime(fmt, time.gmtime(t))
+
+        def close(x):
+          try:
+            x.close()
+          except Exception:
+            pass
+
+        def clip(e):  # an error on one line, both ends kept (the cause is often last)
+          s = ' '.join(str(e).split())
+          return s if len(s) <= 180 else s[:60] + ' ... ' + s[-115:]
+
+        def parse_iso8601_duration(d):
+          m = re.match(r'^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$', d)
+          if not m or d == 'PT':
+            raise ValueError('%s is not an ISO 8601 PT duration' % d)
+          h, mi, se = (int(x or 0) for x in m.groups())
+          return h * 3600 + mi * 60 + se
+
+        def query_marker(execution_id):
+          suffix = re.sub(r'[^0-9a-zA-Z]', '', execution_id)[-8:].lower() or 'default'
+          return 'FIS-SLOW-QUERY-' + suffix
+
+        def row_source(engine, scan_rows):
+          t = SYNTHETIC_SOURCE[engine]
+          if '%d' in t:
+            return t % scan_rows, 'synthetic source of %d rows' % scan_rows
+          return t, 'synthetic source (information_schema.COLUMNS)'
+
+        def get_password(secret_arn, region, fast=False):
+          sm = boto3.client('secretsmanager', region_name=region, config=Config(
+              connect_timeout=2 if fast else 5, read_timeout=3 if fast else 10,
+              retries={'total_max_attempts': 2 if fast else 3, 'mode': 'standard'}))
+          s = sm.get_secret_value(SecretId=secret_arn)['SecretString']
+          try:
+            return json.loads(s)['password']    # JSON with a password key, else plain text
+          except Exception:
+            return s
+
+        def _odbc_brace(v):
+          return '{' + v.replace('}', '}' * 2) + '}'
+
+        def connect(engine, cfg, app_name, timeout, load=False):
+          # timeout bounds each call; a PostgreSQL load connection keeps the server's limit.
+          ep, port, db, user, pw = cfg['endpoint'], cfg['port'], cfg['dbname'], cfg['user'], cfg['password']
+          timeout = int(timeout)
+          if engine == 'postgres':
+            import psycopg2
+            kw = {} if load else {'options': '-c statement_timeout=%d' % (timeout * 1000)}
+            return psycopg2.connect(host=ep, port=port, dbname=db, user=user, password=pw, connect_timeout=10,
+                application_name=app_name, keepalives=1, keepalives_idle=30, keepalives_interval=10,
+                keepalives_count=3, **kw)
+          if engine == 'mysql':
+            import mysql.connector  # use_pure: the C extension's per-cursor ping blocks with Python's GIL held
+            return mysql.connector.connect(host=ep, port=port, database=db, user=user, password=pw, connection_timeout=10,
+                read_timeout=timeout, conn_attrs={'program_name': app_name}, use_pure=True)
+          if engine == 'sqlserver':
+            import pyodbc
+            cs = ('DRIVER={ODBC Driver 18 for SQL Server};SERVER=' + ep + ',' + str(port) + ';DATABASE=' + _odbc_brace(db)
+                + ';UID=' + _odbc_brace(user) + ';PWD=' + _odbc_brace(pw) + ';TrustServerCertificate=yes;APP=' + app_name)
+            conn = pyodbc.connect(cs, timeout=10)
+            conn.timeout = timeout
+            return conn
+          if engine == 'oracle':
+            import oracledb
+            if not ORACLE_CAPS['init']:
+              oracledb.init_oracle_client()
+              ORACLE_CAPS['init'] = True
+            dsn = ('(DESCRIPTION=(TRANSPORT_CONNECT_TIMEOUT=10)(ENABLE=BROKEN)(ADDRESS=(PROTOCOL=TCP)(HOST=%s)(PORT=%s))'
+                '(CONNECT_DATA=(SERVICE_NAME=%s)))' % (ep, port, db))
+            conn = oracledb.connect(user=user, password=pw, dsn=dsn)
+            conn.call_timeout = timeout * 1000
+            cur = conn.cursor()
+            cur.callproc('SYS.DBMS_APPLICATION_INFO.SET_MODULE', [app_name, 'slow-query'])
+            cur.close()
+            return conn
+          raise ValueError('unknown engine ' + engine)
+
+        def expire_in(seconds):
+          subprocess.run(['busctl', '--timeout=4', 'call', 'org.freedesktop.login1', '/org/freedesktop/login1',
+              'org.freedesktop.login1.Manager', 'ScheduleShutdown', 'st', 'poweroff',
+              str(int((time.time() + seconds) * 1e6))], check=True, timeout=5, capture_output=True)
+          print('Self-shutdown in %d minutes.' % (seconds // 60))
+
+        def build_sql(engine, marker, pattern, seconds, work_units, source, iterations=1):
+          c = '/* ' + marker + ' */'
+          if engine == 'postgres':
+            if pattern == 'sleep':
+              return 'SELECT %s pg_catalog.pg_sleep(%d)' % (c, seconds)
+            if pattern == 'realistic':
+              return ('WITH scan AS (SELECT pg_catalog.count(*) AS rows_examined FROM %s src) '
+                  'SELECT %s rows_examined, pg_catalog.pg_sleep(%d) FROM scan' % (source, c, seconds))
+            return ('SELECT %s pg_catalog.sum((SELECT pg_catalog.count(*) FROM pg_catalog.generate_series(1, %d) g WHERE '
+                'pg_catalog.md5(pg_catalog.repeat((g OPERATOR(pg_catalog.+) i)::text, 500)) IS NOT NULL)) AS work_done '
+                'FROM pg_catalog.generate_series(1, %d) i' % (c, work_units, iterations))
+          if engine == 'mysql':
+            if pattern == 'sleep':
+              return 'SELECT %s SLEEP(%d)' % (c, seconds)
+            if pattern == 'realistic':
+              return ('SELECT %s s.rows_examined, SLEEP(%d) FROM (SELECT COUNT(*) AS rows_examined FROM %s src) s'
+                  % (c, seconds, source))
+            return 'SELECT /*+ MAX_EXECUTION_TIME(%d) */ %s BENCHMARK(%d, MD5(RAND()))' % (
+                seconds * 1000 * CPU_BOUND, c, work_units * max(1, iterations))
+          if engine == 'sqlserver':
+            delay = "WAITFOR DELAY '%02d:%02d:%02d' %s" % (seconds // 3600, (seconds % 3600) // 60, seconds % 60, c)
+            if pattern == 'sleep':
+              return delay
+            if pattern == 'realistic':
+              return 'SELECT %s COUNT_BIG(*) AS rows_examined FROM %s src; %s' % (c, source, delay)
+            return ("DECLARE @e DATETIME2 = DATEADD(SECOND, %d, SYSDATETIME()); DECLARE @x BIGINT = 0; "
+                "WHILE SYSDATETIME() < @e SET @x = @x + (SELECT %s COUNT_BIG(*) FROM (SELECT TOP (%d) "
+                "HASHBYTES('SHA2_256', CAST(NEWID() AS VARCHAR(40))) AS h FROM sys.all_objects a CROSS JOIN "
+                "sys.all_objects b) q); SELECT %s @x" % (seconds, c, work_units, c))
+          if engine == 'oracle':
+            pipe = "SYS.DBMS_PIPE.RECEIVE_MESSAGE('%s-%s', %d) AS waited" % (marker, os.urandom(6).hex(), seconds)
+            if pattern == 'realistic':
+              if ORACLE_CAPS['sql_sleep']:
+                return 'SELECT %s (SELECT COUNT(*) FROM %s src) AS rows_examined, %s FROM dual' % (c, source, pipe)
+              return ('DECLARE n NUMBER; BEGIN %s SELECT COUNT(*) INTO n FROM %s src; SYS.DBMS_SESSION.SLEEP(%d); END;'
+                  % (c, source, seconds))
+            if pattern == 'sleep':
+              if ORACLE_CAPS['sql_sleep']:
+                return 'SELECT %s %s FROM dual' % (c, pipe)
+              return 'BEGIN %s SYS.DBMS_SESSION.SLEEP(%d); END;' % (c, seconds)
+            return ("SELECT %s SUM((SELECT COUNT(*) FROM %s WHERE STANDARD_HASH(RPAD(TO_CHAR(g + o.i), 2000, 'x'), "
+                "'SHA256') IS NOT NULL)) AS work_done FROM %s o" % (c, ORA_ROWS % ('g', work_units),
+                ORA_ROWS % ('i', iterations)))
+          raise ValueError('unknown engine ' + engine)
+
+        def consume_results(engine, cur, pattern):
+          if engine == 'sqlserver':
+            while True:    # a realistic batch's WAITFOR runs only when its result set is reached
+              try:
+                cur.fetchall()
+              except Exception:
+                pass
+              if not cur.nextset():
+                return False
+          try:
+            rows = cur.fetchall()
+          except Exception:
+            return False
+          try:
+            return engine == 'mysql' and pattern != 'cpu' and int(rows[-1][-1]) == 1
+          except Exception:
+            return False
+
+        def mysql_sessions(cur, marker):
+          cur.execute(MYSQL_SESSIONS, (marker + '%',))
+          rows = cur.fetchall()
+          if not any(r[0] == r[3] for r in rows):
+            raise RuntimeError('performance_schema (off?) does not list this session, so the sessions of marker %s cannot '
+                'be found' % marker)
+          return [r for r in rows if r[0] != r[3] and not str(r[4]).endswith('-cleanup')]
+
+        def observe(engine, conn, marker):
+          cur = conn.cursor()
+          try:
+            if engine == 'mysql':
+              ages = [float(r[1] or 0) for r in mysql_sessions(cur, marker) if r[2] == 'Query']
+              return len(ages), max(ages or [0])
+            if engine == 'postgres':
+              cur.execute("SELECT pg_catalog.count(*), COALESCE(pg_catalog.max(EXTRACT(EPOCH FROM (pg_catalog.now() "
+                  "OPERATOR(pg_catalog.-) query_start))), 0) FROM pg_catalog.pg_stat_activity WHERE state "
+                  "OPERATOR(pg_catalog.=) 'active' AND application_name" + PG_LIKE, (marker + '%',))
+            elif engine == 'sqlserver':
+              cur.execute("SELECT COUNT(*), COALESCE(MAX(DATEDIFF(SECOND, r.start_time, GETDATE())), 0) "
+                  "FROM sys.dm_exec_requests r JOIN sys.dm_exec_sessions s ON r.session_id = s.session_id "
+                  "WHERE s.program_name LIKE ? AND r.session_id <> @@SPID", (marker + '%',))
+            else:
+              cur.execute("SELECT COUNT(*), NVL(MAX(last_call_et), 0) FROM v$session WHERE module LIKE :1 "
+                  "AND status = 'ACTIVE' AND sid <> SYS_CONTEXT('USERENV','SID')", [marker + '%'])
+            r = cur.fetchone()
+            return int(r[0]), float(r[1])
+          finally:
+            cur.close()
+
+        def server_timeout(engine, conn):
+          cur = conn.cursor()
+          try:
+            if engine == 'postgres':
+              cur.execute("SHOW statement_timeout")
+              return 'statement_timeout=' + str(cur.fetchone()[0])
+            if engine == 'mysql':
+              cur.execute("SELECT @@max_execution_time")
+              return 'max_execution_time=' + str(cur.fetchone()[0]) + 'ms (0 = no limit; SELECT only)'
+            if engine == 'sqlserver':
+              return 'none on SQL Server (client-side timeouts only)'
+            cur.execute("SELECT limit FROM user_resource_limits WHERE resource_name = 'CPU_PER_CALL'")
+            r = cur.fetchone()
+            return 'profile CPU_PER_CALL=' + str(r[0] if r else 'UNKNOWN')
+          finally:
+            cur.close()
+
+        def _list_sessions(engine, cur, marker):
+          if engine == 'postgres':
+            cur.execute("SELECT pg_catalog.count(*) FROM pg_catalog.pg_stat_activity WHERE application_name" + PG_LIKE,
+                (marker + '%',))
+          elif engine == 'mysql':
+            return len(mysql_sessions(cur, marker)), 0
+          elif engine == 'sqlserver':
+            cur.execute("SELECT HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE')")
+            if cur.fetchone()[0] != 1:
+              raise RuntimeError('this user lacks VIEW SERVER STATE, so it cannot see the sessions of marker ' + marker)
+            cur.execute("SELECT count(*) FROM sys.dm_exec_sessions WHERE program_name LIKE ? "
+                "AND program_name NOT LIKE '%-cleanup' AND session_id <> @@SPID", (marker + '%',))
+          else:
+            q = ("SELECT count(*) FROM v$session WHERE module LIKE :1 AND module NOT LIKE '%%-cleanup' "
+                "AND sid <> SYS_CONTEXT('USERENV','SID') AND status %s 'KILLED'")
+            cur.execute(q % '<>', [marker + '%'])
+            left = cur.fetchone()[0]
+            cur.execute(q % '=', [marker + '%'])
+            return left, cur.fetchone()[0]
+          return cur.fetchone()[0], 0
+
+        def check_cleanup_access(engine, cur, marker):
+          if engine == 'sqlserver':
+            for perm in ('VIEW SERVER STATE', 'ALTER ANY CONNECTION'):
+              cur.execute("SELECT HAS_PERMS_BY_NAME(NULL, NULL, ?)", (perm,))
+              if cur.fetchone()[0] != 1:
+                raise RuntimeError('this user lacks ' + perm)
+          if engine == 'oracle':
+            cur.execute("SELECT count(*) FROM gv$session WHERE module LIKE :1", [marker + '%'])
+            cur.fetchall()
+            cur.execute("SELECT count(*) FROM all_procedures WHERE owner = 'RDSADMIN' AND object_name = 'RDSADMIN_UTIL' "
+                "AND procedure_name = 'KILL'")
+            if not cur.fetchone()[0]:
+              raise RuntimeError('this user cannot execute rdsadmin.rdsadmin_util.kill')
+          _list_sessions(engine, cur, marker)
+
+        def _end_own_sessions(engine, cur, marker):
+          if engine == 'postgres':
+            cur.execute("SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE "
+                "application_name" + PG_LIKE, (marker + '%',))
+            return
+          if engine == 'mysql':
+            ids, kill, ok = [int(r[0]) for r in mysql_sessions(cur, marker)], 'KILL %d', ('Unknown thread id', '1094')
+          elif engine == 'sqlserver':
+            cur.execute("SELECT session_id FROM sys.dm_exec_sessions WHERE program_name LIKE ? "
+                "AND program_name NOT LIKE '%-cleanup' AND login_name = SUSER_SNAME() AND session_id <> @@SPID",
+                (marker + '%',))
+            ids, ok = [int(r[0]) for r in cur.fetchall()], ('is not an active process ID', '(6106)')
+            # Rechecked in the same batch so a reused id is never killed.
+            kill = ("SET NOCOUNT ON; DECLARE @k int = 0; IF EXISTS (SELECT 1 FROM sys.dm_exec_sessions WHERE "
+                "session_id = ? AND program_name LIKE ? AND program_name NOT LIKE '%%-cleanup' AND login_name = "
+                "SUSER_SNAME()) BEGIN EXEC('KILL %d'); SET @k = 1; END; SELECT @k")
+          else:
+            cur.execute("SELECT sid, serial#, inst_id FROM gv$session WHERE module LIKE :1 "
+                "AND module NOT LIKE '%-cleanup' AND sid <> SYS_CONTEXT('USERENV','SID')", [marker + '%'])
+            ids, ok = cur.fetchall(), ('ORA-00030', 'ORA-00031')
+          failed = None
+          for i in ids:
+            try:
+              if engine == 'mysql':
+                cur.execute(kill % i)
+              elif engine == 'sqlserver':
+                cur.execute(kill % i, (i, marker + '%'))
+                cur.fetchone()
+              else:
+                cur.callproc('rdsadmin.rdsadmin_util.kill', [int(i[0]), int(i[1]), 'IMMEDIATE'])
+            except Exception as e:
+              if not any(x in str(e) for x in ok):
+                failed = failed or e
+          if failed is not None:
+            raise RuntimeError('could not end %d listed sessions of this run: %s' % (len(ids), failed))
+
+        def end_sessions(engine, cfg, marker, deadline, timeout):
+          conn = cur = None
+          def list_back(renew):
+            # Connect retries to the deadline. A listing that fails on a new connection fails;
+            # on the old one (lost or killed) it is retried once on a new connection.
+            nonlocal conn, cur
+            warned = None
+            while True:
+              fresh = renew or cur is None
+              try:
+                if fresh:
+                  close(conn)
+                  cur = None
+                  conn = connect(engine, cfg, marker + '-cleanup', timeout)
+                  conn.autocommit = True
+                  cur = conn.cursor()
+                return _list_sessions(engine, cur, marker)
+              except Exception as e:
+                if (fresh and cur is not None) or time.time() > deadline - 8:
+                  raise RuntimeError('could not read back the sessions of marker %s: %s' % (marker, str(e).strip()[:200]))
+                if str(e) != warned:
+                  warned = str(e)
+                  print('WARNING: could not %s for cleanup, retrying: %s' % (
+                      'connect' if cur is None else 'list sessions', str(e).strip()[:200]))
+                renew = True
+                time.sleep(2)
+          ended_total, warned = 0, None
+          try:
+            left = list_back(True)[0]
+            while True:
+              try:
+                _end_own_sessions(engine, cur, marker)
+              except Exception as e:
+                if str(e) != warned:
+                  warned = str(e)
+                  print("WARNING: could not end this run's sessions: %s" % str(e).strip()[:200])
+              now, killed = list_back(False)
+              if left > now:    # counted from the read-back, not from the kill calls
+                print('Ended %d session(s) of this run' % (left - now))
+                ended_total += left - now
+              left = now
+              if not (left or killed) or time.time() > deadline - 6:
+                return ended_total, left, killed
+              time.sleep(2)
+          finally:
+            close(cur)
+            close(conn)
+
+        def cleanup_entry(argv):
+          engine, endpoint, port, dbname, user, secret_arn, region, execution_id, deadline_seconds = argv[:9]
+          port, deadline_seconds = int(port), int(deadline_seconds)
+          marker = query_marker(execution_id)
+          deadline = time.time() + deadline_seconds
+          print("Session Cleanup - engine: %s  marker: %s  deadline: %ds" % (engine, marker, deadline_seconds))
+          cfg = {'endpoint': endpoint, 'port': port, 'dbname': dbname, 'user': user, 'password': None}
+          try:
+            cfg['password'] = get_password(secret_arn, region, fast=deadline_seconds < 60)
+            ended, remaining, killed = end_sessions(engine, cfg, marker, deadline, min(30, max(5, deadline_seconds // 4)))
+          except Exception as e:
+            print("ERROR: session cleanup failed before it could finish: %s. Sessions with marker %s may remain; end them "
+                "by hand (README Stop Conditions)." % (str(e).strip()[:400], marker))
+            sys.exit(1)
+          if killed:
+            print("NOTE: %d session(s) of this run are marked KILLED (Oracle is removing them)." % killed)
+          print(json.dumps({"QueryMarker": marker, "SessionsEnded": ended, "SessionsRemaining": remaining,
+              "SessionsMarkedKilled": killed}))
+          if remaining:
+            print("ERROR: %d session(s) with marker %s remain and must be ended by hand." % (remaining, marker))
+            sys.exit(1)
+
+        def run_one_query(engine, conn, marker, pattern, query_seconds, work_units, source, iterations):
+          cur = conn.cursor()
+          started = time.time()
+          try:
+            cur.execute(build_sql(engine, marker, pattern, query_seconds, work_units, source, iterations))
+            interrupted = consume_results(engine, cur, pattern)
+            elapsed = time.time() - started
+            if interrupted:
+              return False, 'interrupted'
+            return (True, 'counted') if elapsed >= COUNTED_FRACTION * query_seconds else (False, 'short')
+          finally:
+            close(cur)
+
+        def query_worker(wid, engine, cfg, marker, pattern, query_seconds, work_units, source, iterations,
+            planned, window, results, lock, abort):
+          worker_start = time.time()
+          w = {'records': [], 'connect_fails': 0, 'last_error': None, 'start': worker_start}
+          with lock:
+            results['workers'][wid] = w
+          end, conn, counted, fast = worker_start + window, None, 0, 0
+          bound = query_seconds * CPU_BOUND if pattern == 'cpu' and engine in CPU_ENGINES else 0
+          try:
+            while counted < planned and time.time() + query_seconds <= end and not abort.is_set():
+              if conn is None:
+                try:
+                  conn = connect(engine, cfg, marker, bound + 1 if bound else query_seconds + 290, load=not bound)
+                  conn.autocommit = True
+                except Exception as e:
+                  w['connect_fails'] += 1
+                  w['last_error'] = clip(e)
+                  anchor = w['records'][-1]['end'] if w['records'] else worker_start
+                  if time.time() - anchor > RECONNECT_SLACK_SECONDS:
+                    with lock:
+                      results.setdefault('fast_fail', 'worker %d: no connection for over %ds: %s'
+                          % (wid + 1, RECONNECT_SLACK_SECONDS, w['last_error']))
+                    abort.set()
+                  time.sleep(2)
+                  continue
+              start = time.time()
+              try:
+                ok, note = run_one_query(engine, conn, marker, pattern, query_seconds, work_units, source, iterations)
+              except Exception as e:
+                ok = bool(bound) and time.time() - start >= bound - 1
+                note = 'counted, ended at the cpu bound' if ok else 'error: %s' % clip(e)
+                close(conn)
+                conn = None
+              took = time.time() - start
+              w['records'].append({'start': start, 'end': start + took, 'counted': ok, 'note': note})
+              counted += ok
+              fast = 0 if ok or took >= 2 else fast + 1
+              if fast >= FAST_FAILS:
+                with lock:
+                  results.setdefault('fast_fail', 'worker %d: %d queries in a row failed in 2 s: %s' % (wid + 1, fast, note))
+                abort.set()
+              elif not ok and took < 2:
+                time.sleep(2)
+          finally:
+            if conn is not None:
+              close(conn)
+
+        def observer(engine, cfg, marker, deadline, threshold, results, lock, stop):
+          conn = None
+          try:
+            conn = connect(engine, cfg, marker + '-observer', 30)
+            conn.autocommit = True
+            while time.time() < deadline and not stop.is_set():
+              try:
+                active, max_age = observe(engine, conn, marker)
+                with lock:
+                  results['max_observed_seconds'] = max(results['max_observed_seconds'], max_age)
+                  results['max_concurrent_observed'] = max(results['max_concurrent_observed'], active)
+                  results['samples'] += 1
+                  results['observed_over_threshold'] |= max_age >= threshold
+              except Exception as e:
+                results['observer_error'] = str(e)[:160]
+              stop.wait(max(0, min(OBSERVER_INTERVAL_SECONDS, deadline - time.time())))
+          except Exception as e:
+            print('Observer unavailable (%s)' % str(e)[:120], file=sys.stderr)
+          finally:
+            if conn is not None:
+              close(conn)
+
+        def calibrate_cpu(engine, cfg, marker, ceiling, target_seconds, deadline):
+          # Grow the unit (<= ceiling), then the repeats, until one timing lasts 2 s; use the fastest of 3 at that size.
+          cap, want = ORA_MAX_ROWS if engine == 'oracle' else 10 ** 9, MIN_BURN_UNIT_SECONDS * CALIBRATION_ITERATIONS
+          units, its, good = min(CALIBRATION_START_UNITS, ceiling), CALIBRATION_ITERATIONS, None
+          conn = connect(engine, cfg, marker + '-calib', 200)
+          def timed(u, i):
+            cur, started = conn.cursor(), time.time()
+            try:
+              cur.execute(build_sql(engine, marker + '-calib', 'cpu', 200, u, None, i))
+              cur.fetchall()
+              return time.time() - started
+            finally:
+              cur.close()
+          try:
+            conn.autocommit = True
+            for _ in range(16):
+              if time.time() > deadline:
+                raise RuntimeError('CPU calibration ran past the %ds setup budget; lower CpuWorkUnits'
+                    % SETUP_LIMIT_SECONDS)
+              try:
+                good = (units, its, timed(units, its))
+              except Exception as e:
+                if good is None:
+                  raise
+                print("Calibration: %d units failed (%s); using %d" % (units, str(e)[:100], good[0]))
+                units, its, ceiling = good[0], good[1], good[0]
+              if good[2] >= want:
+                break
+              f = min(40.0, max(2.0, 1.2 * want / max(good[2], 1e-6)))
+              if units < ceiling:
+                units = min(ceiling, int(units * f))
+              elif its < cap:
+                its = min(cap, int(its * f))
+              else:
+                break
+            best = good[2]
+            for _ in range(2 * (good[2] >= want)):  # one slow timing can't shorten every query
+              if time.time() > deadline:
+                break
+              try:
+                best = min(best, timed(*good[:2]))
+              except Exception:
+                break
+          finally:
+            close(conn)
+          if good[2] < want:    # never computed from a timing too short to trust
+            raise RuntimeError('%d x %d units take only %.3fs; raise CpuWorkUnits' % (good[1], good[0], good[2]))
+          unit = best / good[1]
+          iterations = max(1, int(round(target_seconds / unit)))
+          if iterations > cap:
+            raise RuntimeError('needs %d repeats of %d units, over %d; raise CpuWorkUnits' % (iterations, good[0], cap))
+          return iterations, unit, good[0]
+
+        def summarize(results, worker_count, planned, query_seconds):
+          # Pass: counted queries (each credited <= the cpu bound) total >= 95% of planned x QD, no gap over the slack.
+          total, short, lines, detail, firsts, errors = 0, 0, [], [], [], []
+          need = COUNTED_FRACTION * planned * query_seconds
+          for wid in range(worker_count):
+            w = results['workers'].get(wid) or {'records': [], 'connect_fails': 0, 'last_error': None, 'start': None}
+            recs = list(w['records'])
+            counted = sum(1 for r in recs if r['counted'])
+            got = sum(min(r['end'] - r['start'], query_seconds * CPU_BOUND) for r in recs if r['counted'])
+            prev = ([w.get('start') or recs[0]['start']] if recs else []) + [r['end'] for r in recs[:-1]]
+            gap = max([r['start'] - p for p, r in zip(prev, recs)] or [0])
+            total += counted
+            firsts += [recs[0]['start']] if recs else []
+            bad = got < need or gap > RECONNECT_SLACK_SECONDS
+            short += bad
+            why = ' - CUT SHORT: %d of %d planned counted, %ds of %ds, longest gap %ds %s' % (counted, planned, got, need,
+                gap, w['last_error'] or '') if bad else ''
+            lines.append(('worker %d: %d queries (%d counted of %d planned, %d replacement(s), %d failed connect(s)) %s%s'
+                % (wid + 1, len(recs), counted, planned, max(0, len(recs) - planned), w['connect_fails'],
+                '%s to %s' % (utc(recs[0]['start']), utc(recs[-1]['end'], '%H:%M:%SZ')) if recs else '-', why))[:200])
+            errors += ['w%d q%d %s' % (wid + 1, i + 1, r['note']) for i, r in enumerate(recs) if r['note'][:5] == 'error']
+            detail += ['w%d q%d %s-%s %.1fs %s' % (wid + 1, i + 1, utc(r['start']), utc(r['end'], '%H:%M:%SZ'),
+                r['end'] - r['start'], r['note']) for i, r in enumerate(recs)]
+          out, used = [], 0
+          for i, d in enumerate(detail):
+            used += len(d) + 3
+            if used > DETAIL_CHARS + 3:
+              out.append('... %d more not shown' % (len(detail) - i))
+              break
+            out.append(d)
+          return total, short, lines, out, (utc(min(firsts)) if firsts else None), errors
+
+        def main():
+          t_start = time.time()
+          (engine, endpoint, port, dbname, user, secret_arn, pattern, query_iso, experiment_iso, concurrent, threshold,
+              work_units, scan_rows, region, execution_id) = sys.argv[1:16]
+          port, concurrent, work_units, scan_rows, threshold = int(port), int(concurrent), int(work_units), int(scan_rows), \
+              float(threshold)
+
+          query_seconds = parse_iso8601_duration(query_iso)
+          experiment_seconds = parse_iso8601_duration(experiment_iso)
+          if not (0 < experiment_seconds and experiment_seconds + query_seconds <= MAX_LOAD_SECONDS and
+              threshold + 10 <= query_seconds <= experiment_seconds):
+            print("ERROR: needs threshold + 10 <= QueryDuration <= ExperimentDuration and the two at most PT3H together.")
+            sys.exit(2)
+          planned = experiment_seconds // query_seconds
+          window = (planned + 1) * query_seconds + OVERRUN_FRACTION * planned * query_seconds + RECONNECT_SLACK_SECONDS
+          overrun = (CPU_BOUND - 1) * query_seconds if pattern == 'cpu' else 0
+          try:
+            expire_in(int(SETUP_LIMIT_SECONDS + 0.2 * concurrent + window + overrun + JOIN_GRACE_SECONDS + 15 + 1100))
+          except Exception as e:
+            print("ERROR: could not move the self-shutdown set at boot (%s); no query was started." % str(e)[:200])
+            sys.exit(1)
+          if os.path.exists(STOPPED % execution_id):    # a stop came meanwhile: back to 10 minutes
+            try:
+              expire_in(600)
+            finally:
+              print("Experiment stopped before load started; no load started.")
+              sys.exit(1)
+
+          marker = query_marker(execution_id)
+          print("Engine: %s  Endpoint: %s:%d  Database: %s  User: %s" % (engine, endpoint, port, dbname, user))
+          print("Pattern: %s  Planned per worker: %d x %ds  Concurrent: %d  Marker: %s  Load window per worker: %ds"
+              % (pattern, planned, query_seconds, concurrent, marker, window))
+          source, source_label = row_source(engine, scan_rows)
+
+          try:
+            password = get_password(secret_arn, region)
+          except Exception as e:
+            print("ERROR: Failed to retrieve password: %s" % e)
+            sys.exit(1)
+          cfg = {'endpoint': endpoint, 'port': port, 'dbname': dbname, 'user': user, 'password': password}
+
+          try:    # no PostgreSQL limit of its own, so it reads the server's
+            probe = connect(engine, cfg, marker + '-probe', 30, load=True)
+            probe.autocommit = True
+          except Exception as e:
+            print("ERROR: could not connect to the database: %s" % str(e).strip()[:300])
+            sys.exit(1)
+          try:
+            try:
+              print("Server-side statement limit: %s" % server_timeout(engine, probe))
+            except Exception as e:
+              print("Could not probe server-side statement limit: %s" % str(e)[:160])
+            cur = probe.cursor()
+            if engine == 'postgres':
+              cur.execute("SET statement_timeout TO 30000")
+            if engine == 'oracle':
+              try:
+                cur.execute("SELECT SYS.DBMS_PIPE.RECEIVE_MESSAGE('fis-probe', 0) FROM dual")
+                ORACLE_CAPS['sql_sleep'] = cur.fetchone() is not None
+              except Exception:
+                cur = probe.cursor()
+              print("Oracle statement form: %s" % ("single SQL statement" if ORACLE_CAPS['sql_sleep'] else
+                  "PL/SQL block (grant EXECUTE ON SYS.DBMS_PIPE for one statement)"))
+            try:
+              check_cleanup_access(engine, cur, marker)
+            except Exception as e:
+              print("ERROR: the cleanup could not end this run's sessions (%s); no query was started (README "
+                  "Prerequisites)." % str(e).strip()[:300])
+              sys.exit(1)
+          finally:
+            probe.close()
+
+          iterations = 1
+          if pattern == 'cpu' and engine in CPU_ENGINES:
+            try:
+              iterations, unit_seconds, work_units = calibrate_cpu(engine, cfg, marker, work_units, query_seconds * CPU_FILL,
+                  t_start + SETUP_LIMIT_SECONDS)
+              print("Calibration: one burn of %d units takes %.4fs; %d repeats fill %ds"
+                  % (work_units, unit_seconds, iterations, query_seconds * CPU_FILL))
+            except Exception as e:
+              print("ERROR: CPU calibration failed: %s" % str(e)[:200])
+              sys.exit(1)
+          if time.time() - t_start > SETUP_LIMIT_SECONDS:
+            print("ERROR: setup took over %ds; no query was started." % SETUP_LIMIT_SECONDS)
+            sys.exit(1)
+
+          print("Statement: %s" % build_sql(engine, marker, pattern, query_seconds, work_units, source, iterations)[:300])
+          results = {'workers': {}, 'max_observed_seconds': 0.0, 'max_concurrent_observed': 0,
+              'observed_over_threshold': False, 'samples': 0, 'observer_error': None}
+          lock, stop, abort = threading.Lock(), threading.Event(), threading.Event()
+          load_end = time.time() + 0.2 * concurrent + window
+          join_end = load_end + overrun + JOIN_GRACE_SECONDS
+          obs = threading.Thread(target=observer, args=(engine, cfg, marker, join_end, threshold, results, lock, stop),
+              daemon=True)
+          obs.start()
+          threads = [threading.Thread(target=query_worker, daemon=True, args=(i, engine, cfg, marker, pattern, query_seconds,
+              work_units, source, iterations, planned, window, results, lock, abort)) for i in range(concurrent)]
+          for t in threads:
+            t.start()
+            time.sleep(0.2)
+          while time.time() < join_end and any(t.is_alive() for t in threads) and not abort.wait(1):
+            pass
+          stop.set()
+          obs.join(timeout=15)
+          hung = 0 if abort.is_set() else sum(1 for t in threads if t.is_alive())
+
+          total, short, lines, detail, first, errors = summarize(results, concurrent, planned, query_seconds)
+          fault_injected = short == 0 and hung == 0 and not abort.is_set()
+          print(json.dumps({"QueryMarker": marker, "QueryPattern": pattern,
+              "ScanSource": source_label if pattern == 'realistic' else None,
+              "OracleSingleStatementForm": ORACLE_CAPS['sql_sleep'] if engine == 'oracle' else None,
+              "CpuBurnIterations": iterations if pattern == 'cpu' else None,
+              "ConcurrentQueries": concurrent, "PlannedPerWorker": planned, "CountedLongQueries": total,
+              "WorkersCutShort": short, "HungWorkers": hung, "StoppedEarly": results.get('fast_fail'),
+              "FirstQueryStartUTC": first, "LongQueryThresholdSeconds": threshold,
+              "LongestObservedInSessionViewSeconds": round(results['max_observed_seconds'], 1),
+              "PeakConcurrentInSessionView": results['max_concurrent_observed'],
+              "SessionViewSamples": results['samples'],
+              "VisibleToServerSideMonitoring": results['observed_over_threshold'],
+              "FaultInjected": fault_injected}))
+          if abort.is_set():
+            print("ERROR: the run stopped early - %s" % results['fast_fail'])
+          elif not fault_injected:
+            print("ERROR: Fault was not reliably injected - %d of %d workers short of their planned load, %d hung."
+                % (short, concurrent, hung))
+          elif not results['samples']:
+            print("NOTE: the observer could not read the session view; visibility not assessed.")
+          elif not results['observed_over_threshold']:
+            print("NOTE: no session-view sample caught a query at or over %ds." % threshold)
+          print("Workers still running a query %ds after the load's deadline: %d" % (JOIN_GRACE_SECONDS, hung))
+          if results['observer_error']:
+            print("Observer note: %s" % results['observer_error'][:160])
+          for line in lines:
+            print("  " + line)
+          if errors:
+            print("Query errors (first 10 of %d):" % len(errors))
+            for line in errors[:10]:
+              print("  " + line)
+          print("Query detail (UTC start-end, length, result):")
+          for line in detail:
+            print("  " + line)
+          sys.stdout.flush()
+          os._exit(0 if fault_injected else 1)   # blocked daemon workers can't hold the exit
+
+        if __name__ == '__main__':
+          cleanup_entry(sys.argv[2:]) if sys.argv[1:2] == ['--cleanup'] else main()
+        PYTHON_EOF
+        mv "$RUN_DIR/slow_query.py.tmp" "$RUN_DIR/slow_query.py"
+
+        python3 -u "$RUN_DIR/slow_query.py" \
+         "{{ DatabaseEngine }}" "{{ DatabaseEndpoint }}" "{{ DatabasePort }}" "{{ DatabaseName }}" \
+         "{{ DatabaseUser }}" "{{ DatabasePasswordSecretArn }}" "{{ QueryPattern }}" "{{ QueryDuration }}" \
+         "{{ ExperimentDuration }}" "{{ ConcurrentQueries }}" "{{ LongQueryThresholdSeconds }}" \
+         "{{ CpuWorkUnits }}" "{{ ScanRowCount }}" \
+         "{{ global:REGION }}" "{{ automation:EXECUTION_ID }}" 9>&- &
+        LOAD_PID=$!
+        LOAD_START=$(awk '{sub(/.*\) /, ""); print $20}' "/proc/$LOAD_PID/stat" 2>/dev/null || true)
+        echo "$LOAD_PID $LOAD_START" > "$RUN_DIR/load.pid"
+        exec 9>&-
+        set +e
+        wait "$LOAD_PID"
+        RC=$?
+        timeout -k 1 5 busctl --timeout=4 call org.freedesktop.login1 /org/freedesktop/login1 \
+          org.freedesktop.login1.Manager ScheduleShutdown st poweroff "$(( ($(date +%s) + 600) * 1000000 ))" \
+          >/dev/null 2>&1 || echo "WARNING: could not schedule self-shutdown in 10 minutes."
+        exit $RC
+
+- name: TerminateQueries
+  action: 'aws:runCommand'
+  timeoutSeconds: 320
+  isCritical: true
+  onFailure: 'step:CleanupInfrastructure'
+  onCancel: 'step:StopQueriesOnCancel'
+  nextStep: CleanupInfrastructure
+  inputs:
+    DocumentName: 'AWS-RunShellScript'
+    InstanceIds:
+    - '{{ LaunchLoadGenerator.InstanceId }}'
+    TimeoutSeconds: 60
+    Parameters:
+      executionTimeout: '240'
+      commands:
+      - |
+        #!/bin/bash
+        timeout -k 1 5 busctl --timeout=4 call org.freedesktop.login1 /org/freedesktop/login1 \
+          org.freedesktop.login1.Manager ScheduleShutdown st poweroff "$(( ($(date +%s) + 600) * 1000000 ))" \
+          >/dev/null 2>&1 || echo "WARNING: could not schedule self-shutdown in 10 minutes."
+        BASE=/var/lib/fis-database-slow-query
+        RUN_DIR="$BASE/{{ automation:EXECUTION_ID }}"
+        if [ ! -f "$RUN_DIR/cleanup.sh" ]; then
+          echo "No cleanup script: load never started."; exit 0
+        fi
+        for f in "$BASE" "$RUN_DIR" "$RUN_DIR/cleanup.sh"; do
+          if [ -L "$f" ] || [ "$(stat -c '%u' "$f")" != "0" ] || [ $(( 0$(stat -c '%a' "$f") & 077 )) -ne 0 ]; then
+            echo "ERROR: $f is not owned by root and private to it; not running it."; exit 1
+          fi
+        done
+        exec bash "$RUN_DIR/cleanup.sh" 10 180 200
+
+- name: CleanupInfrastructure
+  action: 'aws:executeScript'
+  timeoutSeconds: 180
+  isCritical: true
+  onFailure: 'Abort'
+  onCancel: 'step:CleanupInfrastructureOnCancel'
+  isEnd: true
+  inputs:
+    Runtime: python3.11
+    Handler: cleanup_infrastructure
+    Script: |
+      import time, boto3
+      from botocore.config import Config
+      GONE = ('shutting-down', 'terminated')
+
+      def cleanup_infrastructure(events, context):
+        xid = events['ExecutionId']
+        start = time.time()
+        deadline = start + int(events['DeadlineSeconds'])
+        ec2 = boto3.client('ec2', config=Config(connect_timeout=3, read_timeout=5,
+            retries={'total_max_attempts': 3, 'mode': 'standard'}))
+        seen, asked, err = {}, set(), None
+        def sweep():
+          nonlocal err
+          if time.time() > deadline - 8:
+            return None
+          try:
+            insts = [i for r in ec2.describe_instances(
+                Filters=[{'Name': 'client-token', 'Values': [xid]}])['Reservations'] for i in r['Instances']]
+          except Exception as e:
+            err = str(e)
+            return None
+          seen.update((i['InstanceId'], i['State']['Name']) for i in insts)
+          todo = [i['InstanceId'] for i in insts if i['State']['Name'] not in GONE and i['InstanceId'] not in asked]
+          if todo:
+            try:
+              resp = ec2.terminate_instances(InstanceIds=todo)
+              asked.update(todo)
+              seen.update((t['InstanceId'], t.get('CurrentState', {}).get('Name', 'shutting-down'))
+                  for t in resp.get('TerminatingInstances', []))
+            except Exception as e:
+              err = 'terminating ' + ', '.join(todo) + ': ' + str(e)
+          return [k for k, s in seen.items() if s not in GONE]
+        swept = start
+        pending = p = sweep()
+        while time.time() < deadline - 15 and (pending != [] or swept < start + 20):
+          time.sleep(max(0, min(5 if p is not None else 1, deadline - 15 - time.time())))
+          swept = time.time()
+          p = sweep()
+          pending = pending if p is None and pending is not None else p
+        print('; '.join('%s is %s' % kv for kv in seen.items()) or 'Nothing of this run was found.')
+        if pending is None or pending:
+          why = ('listing instances: ' + (err or 'not done before the deadline')) if pending is None \
+              else ('not shutting down: ' + ', '.join(pending) + ((' (' + err + ')') if err else ''))
+          raise RuntimeError('Cleanup of execution %s is incomplete: %s. See README Manual restore.' % (xid, why))
+        return {'Instances': seen}
+    InputPayload:
+      ExecutionId: '{{ automation:EXECUTION_ID }}'
+      DeadlineSeconds: '120'
+
+- name: StopQueriesOnCancel
+  action: 'aws:runCommand'
+  timeoutSeconds: 70
+  isCritical: true
+  onFailure: 'step:CleanupInfrastructureOnCancel'
+  onCancel: 'step:CleanupInfrastructureOnCancel'
+  nextStep: CleanupInfrastructureOnCancel
+  inputs:
+    DocumentName: 'AWS-RunShellScript'
+    InstanceIds:
+    - '{{ LaunchLoadGenerator.InstanceId }}'
+    TimeoutSeconds: 30
+    Parameters:
+      executionTimeout: '30'
+      commands:
+      - |
+        #!/bin/bash
+        umask 077
+        BASE=/var/lib/fis-database-slow-query
+        RUN_DIR="$BASE/{{ automation:EXECUTION_ID }}"
+        if [ ! -e "$BASE" ]; then mkdir -m 0700 "$BASE" || true; fi
+        if [ -L "$BASE" ] || [ ! -d "$BASE" ] || [ "$(stat -c '%u %a' "$BASE")" != "0 700" ]; then
+          echo "ERROR: $BASE must be a directory owned by root with mode 0700; not running the cleanup."; exit 1
+        fi
+        exec 9>>"$BASE/{{ automation:EXECUTION_ID }}.lock"
+        flock -w 2 9 || echo "WARNING: could not take this run's lock within 2 s; marking stopped anyway."
+        : > "$BASE/{{ automation:EXECUTION_ID }}.stopped"
+        exec 9>&-
+        { timeout -k 1 5 busctl --timeout=4 call org.freedesktop.login1 /org/freedesktop/login1 \
+          org.freedesktop.login1.Manager ScheduleShutdown st poweroff "$(( ($(date +%s) + 600) * 1000000 ))" \
+          >/dev/null 2>&1 || echo "WARNING: could not schedule self-shutdown in 10 minutes."; } &
+        if [ ! -f "$RUN_DIR/cleanup.sh" ]; then
+          echo "No cleanup script: load never started."; exit 0
+        fi
+        for f in "$BASE" "$RUN_DIR" "$RUN_DIR/cleanup.sh"; do
+          if [ -L "$f" ] || [ "$(stat -c '%u' "$f")" != "0" ] || [ $(( 0$(stat -c '%a' "$f") & 077 )) -ne 0 ]; then
+            echo "ERROR: $f is not owned by root and private to it; not running it."; exit 1
+          fi
+        done
+        exec bash "$RUN_DIR/cleanup.sh" 2 20 24
+
+- name: CleanupInfrastructureOnCancel
+  action: 'aws:executeScript'
+  timeoutSeconds: 45
+  isCritical: true
+  onFailure: 'Abort'
+  onCancel: 'Abort'
+  isEnd: true
+  inputs:
+    Runtime: python3.11
+    Handler: cleanup_infrastructure
+    Script: |
+      import time, boto3
+      from botocore.config import Config
+      GONE = ('shutting-down', 'terminated')
+
+      def cleanup_infrastructure(events, context):
+        xid = events['ExecutionId']
+        start = time.time()
+        deadline = start + int(events['DeadlineSeconds'])
+        ec2 = boto3.client('ec2', config=Config(connect_timeout=1, read_timeout=2,
+            retries={'total_max_attempts': 2, 'mode': 'standard'}))
+        seen, asked, err = {}, set(), None
+        def sweep():
+          nonlocal err
+          if time.time() > deadline - 8:
+            return None
+          try:
+            insts = [i for r in ec2.describe_instances(
+                Filters=[{'Name': 'client-token', 'Values': [xid]}])['Reservations'] for i in r['Instances']]
+          except Exception as e:
+            err = str(e)
+            return None
+          seen.update((i['InstanceId'], i['State']['Name']) for i in insts)
+          todo = [i['InstanceId'] for i in insts if i['State']['Name'] not in GONE and i['InstanceId'] not in asked]
+          if todo:
+            try:
+              resp = ec2.terminate_instances(InstanceIds=todo)
+              asked.update(todo)
+              seen.update((t['InstanceId'], t.get('CurrentState', {}).get('Name', 'shutting-down'))
+                  for t in resp.get('TerminatingInstances', []))
+            except Exception as e:
+              err = 'terminating ' + ', '.join(todo) + ': ' + str(e)
+          return [k for k, s in seen.items() if s not in GONE]
+        swept = start
+        pending = p = sweep()
+        while time.time() < deadline - 15 and (pending != [] or swept < start + 20):
+          time.sleep(max(0, min(5 if p is not None else 1, deadline - 15 - time.time())))
+          swept = time.time()
+          p = sweep()
+          pending = pending if p is None and pending is not None else p
+        print('; '.join('%s is %s' % kv for kv in seen.items()) or 'Nothing of this run was found.')
+        if pending is None or pending:
+          why = ('listing instances: ' + (err or 'not done before the deadline')) if pending is None \
+              else ('not shutting down: ' + ', '.join(pending) + ((' (' + err + ')') if err else ''))
+          raise RuntimeError('Cleanup of execution %s is incomplete: %s. See README Manual restore.' % (xid, why))
+        return {'Instances': seen}
+    InputPayload:
+      ExecutionId: '{{ automation:EXECUTION_ID }}'
+      DeadlineSeconds: '35'
+
+outputs:
+  - LaunchLoadGenerator.InstanceId
