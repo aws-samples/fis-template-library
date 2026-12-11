@@ -918,6 +918,20 @@ mainSteps:
           # Run this run's own cleanup script, which ExhaustDatabaseIO wrote before it started the load.
           BASE=/var/lib/fis-database-io-exhaustion
           RUN_DIR="$BASE/{{ automation:EXECUTION_ID }}"
+          # Mark this run stopped before the no-cleanup-script exit below, under the lock the load step holds while it
+          # starts the load, so a load command the agent has queued but not yet started never starts even when this run
+          # failed before writing cleanup.sh. Same create-and-mark path as StopLoadAndDropTablesOnCancel.
+          if [ ! -e "$BASE" ]; then
+              mkdir -m 0700 "$BASE" || true
+          fi
+          if [ -L "$BASE" ] || [ ! -d "$BASE" ] || [ "$(stat -c '%u %a' "$BASE")" != "0 700" ]; then
+              echo "ERROR: $BASE must be a directory owned by root with mode 0700; not marking the run stopped."
+              exit 1
+          fi
+          exec 9>>"$BASE/{{ automation:EXECUTION_ID }}.lock"
+          flock -w 2 9 || echo "WARNING: could not take this run's lock within 2 s; the load checks the marker itself, so marking the run stopped anyway."
+          : > "$BASE/{{ automation:EXECUTION_ID }}.stopped"
+          exec 9>&-
           if [ ! -f "$RUN_DIR/cleanup.sh" ]; then
               echo "No cleanup script in $RUN_DIR: the load never started on this instance, so there is nothing to stop or drop."
               exit 0
