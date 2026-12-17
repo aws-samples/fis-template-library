@@ -1,0 +1,1247 @@
+schemaVersion: '0.3'
+description: 'Create ephemeral load generator to exhaust database I/O capacity with heavy read/write operations'
+assumeRole: 'arn:aws:iam::{{ global:ACCOUNT_ID }}:role/DatabaseSpaceExhaustion-SSM-Automation-Role'
+
+parameters:
+  DatabaseEngine:
+    type: String
+    description: 'Database engine type'
+    default: 'postgres'
+    allowedValues:
+      - postgres
+      - mysql
+      - sqlserver
+      - oracle
+
+  DatabaseEndpoint:
+    type: String
+    allowedPattern: '^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$'
+    description: 'Database endpoint hostname'
+
+  DatabasePort:
+    type: String
+    allowedPattern: '^[0-9]{1,5}$'
+    description: 'Database port number'
+    default: '5432'
+
+  DatabaseName:
+    type: String
+    allowedPattern: '^[A-Za-z0-9_.-]{1,128}$'
+    description: 'Database name to connect to (postgres: postgres, mysql: mysql, sqlserver: master, oracle: ORCL)'
+    default: 'postgres'
+
+  DatabaseUser:
+    type: String
+    allowedPattern: '^[A-Za-z0-9_.@-]{1,128}$'
+    description: 'Database username'
+    default: 'postgres'
+
+  DatabasePasswordSecretArn:
+    type: String
+    allowedPattern: '^arn:aws(-[a-z]+)*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@!-]+$'
+    description: 'ARN of Secrets Manager secret containing database password. Retrieved on the EC2 load generator using its instance profile role - see database-space-exhaustion-ec2-instance-role-iam-policy.json'
+
+  WorkerThreads:
+    type: String
+    allowedPattern: '^[1-9][0-9]{0,2}$'
+    description: 'Number of concurrent worker threads generating I/O load (1-999). Each opens one database connection.'
+    default: '50'
+
+  ExperimentDuration:
+    type: String
+    allowedPattern: '^PT([0-9]+H)?([0-9]+M)?([0-9]+S)?$'
+    description: 'Duration of the timed I/O phase in ISO8601 format, from PT1S to PT110M (e.g., PT10M for 10 minutes, PT1H for 1 hour). The load script refuses longer values before it starts any load.'
+    default: 'PT10M'
+
+  TargetSpaceGB:
+    type: String
+    description: 'How much storage to consume, in GiB, spread evenly across WorkerThreads. This is the size of the fault. Storage autoscaling, where enabled, expands by more than this and that expansion is not reversible - see the README before raising it.'
+    default: '10'
+    allowedPattern: '^(0\.[0-9]*[1-9][0-9]*|[1-9][0-9]{0,3}(\.[0-9]+)?)$'
+
+  RowSizeMB:
+    type: String
+    description: 'Size in MiB of the payload written per row. Larger rows fill space with fewer statements; smaller rows produce more row-level churn.'
+    default: '1'
+    allowedPattern: '^(0\.[0-9]*[1-9][0-9]*|[1-9][0-9]{0,2}(\.[0-9]+)?)$'
+
+  FillTimeout:
+    type: String
+    description: 'Maximum time for the fill phase, ISO 8601. If the target is not written by then the workers stop filling and the space measured so far is checked against MinSpaceAchievedPercentage. Counted together with ExperimentDuration against the run budget.'
+    default: 'PT30M'
+    allowedPattern: '^PT(?=[0-9])([0-9]+H)?([0-9]+M)?([0-9]+S)?$'
+
+  MinSpaceAchievedPercentage:
+    type: String
+    description: 'Minimum percentage of TargetSpaceGB that must be measured as consumed for the run to count as a successful fault injection. Below this the fill step fails; the tables are still dropped. MySQL reports an estimate rather than an exact size, so allow more headroom there.'
+    default: '90'
+    allowedPattern: '^([1-9][0-9]?|100)$'
+
+  SubnetId:
+    type: String
+    allowedPattern: '^subnet-[0-9a-f]{8,17}$'
+    description: 'Subnet ID for load generator instance. Must route to the database, and to SSM/SSM Messages, Secrets Manager, and package repository endpoints - see README Prerequisites'
+
+  LoadGeneratorSecurityGroupId:
+    type: String
+    allowedPattern: '^sg-[0-9a-f]{8,17}$'
+    description: 'Security group you created for the load generator, in the VPC of SubnetId and tagged FIS-Experiment=DatabaseSpaceExhaustion. Your database security group must allow it on DatabasePort. See README Prerequisites'
+
+  InstanceType:
+    type: String
+    allowedPattern: '^[a-z0-9-]+\.[a-z0-9]+$'
+    description: 'EC2 instance type (use t3.medium or larger for high thread counts)'
+    default: 't3.medium'
+
+  LatestAmiId:
+    type: String
+    description: 'Amazon Linux 2023 AMI ID'
+    default: '{{ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+
+mainSteps:
+  - name: CheckTargets
+    action: 'aws:executeScript'
+    timeoutSeconds: 120
+    isCritical: true
+    # Everything the run depends on is checked before anything is created.
+    onFailure: 'Abort'
+    onCancel: 'Abort'
+    inputs:
+      Runtime: python3.11
+      Handler: check
+      Script: |
+        import re, boto3
+        from botocore.config import Config
+
+        cfg = Config(connect_timeout=5, read_timeout=10, retries={'max_attempts': 3, 'mode': 'standard'})
+
+        ENGINES = {'postgres': ('postgres', 'aurora-postgresql'), 'mysql': ('mysql', 'aurora-mysql'),
+            'sqlserver': ('sqlserver',), 'oracle': ('oracle',)}
+        MAX_RUN_SECONDS = 6600
+
+        def ready(tags):
+          return any(t.get('Key') == 'FIS-Ready' and t.get('Value') == 'True' for t in tags or [])
+
+        def dur(s):
+          m = re.match(r'^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$', s)
+          if not m or s == 'PT':
+            raise Exception('%s is not an ISO 8601 PT duration' % s)
+          h, mi, se = (int(x or 0) for x in m.groups())
+          return h * 3600 + mi * 60 + se
+
+        def check(events, context):
+          # The load re-checks every numeric bound before it starts; what only this step can do is
+          # confirm the endpoint really is the RDS target it claims to be, before anything is created.
+          engine = events['Engine']
+          hold, fill = dur(events['ExperimentDuration']), dur(events['FillTimeout'])
+          if hold <= 0 or fill <= 0 or hold + fill > MAX_RUN_SECONDS:
+            raise Exception('FillTimeout plus ExperimentDuration is %ds; each must be more than 0 and '
+                'together at most %ds' % (hold + fill, MAX_RUN_SECONDS))
+          ep, port = events['Endpoint'].lower().rstrip('.'), int(events['Port'])
+          rds = boto3.client('rds', config=cfg)
+          hits, cluster_tags = [], {}
+          for page in rds.get_paginator('describe_db_clusters').paginate():
+            for d in page['DBClusters']:
+              cluster_tags[d['DBClusterIdentifier']] = d.get('TagList')
+              if ep == (d.get('Endpoint') or '').lower():
+                hits.append((d['DBClusterArn'], d.get('TagList'), None, d.get('Port'), d.get('Engine')))
+              elif ep in [x.lower() for x in [d.get('ReaderEndpoint')] + (d.get('CustomEndpoints') or []) if x]:
+                raise Exception('%s is a reader or custom endpoint of %s; use the writer endpoint or one instance '
+                    'endpoint' % (ep, d['DBClusterArn']))
+          for page in rds.get_paginator('describe_db_instances').paginate():
+            for d in page['DBInstances']:
+              e = d.get('Endpoint') or {}
+              if (e.get('Address') or '').lower() == ep:
+                hits.append((d['DBInstanceArn'], d.get('TagList'), d.get('DBClusterIdentifier'), e.get('Port'), d.get('Engine')))
+          if len(hits) != 1:
+            raise Exception('Endpoint %s matches %d RDS instances or cluster writer endpoints here, not 1; a non-RDS '
+                'endpoint is not supported (nor an RDS Proxy).' % (ep, len(hits)))
+          arn, tags, cluster_id, p, eng = hits[0]
+          if not any(eng == x or (eng or '').startswith(x + '-') for x in ENGINES[engine]):
+            raise Exception('%s runs engine %s, not one DatabaseEngine %s supports' % (arn, eng, engine))
+          if not (ready(tags) or (cluster_id is not None and ready(cluster_tags.get(cluster_id)))):
+            raise Exception('%s does not have the tag FIS-Ready=True (on it or its cluster)' % arn)
+          if p is not None and p != port:
+            raise Exception('DatabasePort %d is not the port of %s (%s)' % (port, arn, p))
+          print('Target %s is FIS-Ready' % arn)
+
+      InputPayload:
+        Engine: '{{ DatabaseEngine }}'
+        Endpoint: '{{ DatabaseEndpoint }}'
+        Port: '{{ DatabasePort }}'
+        ExperimentDuration: '{{ ExperimentDuration }}'
+        FillTimeout: '{{ FillTimeout }}'
+  - name: LaunchLoadGenerator
+    action: 'aws:runInstances'
+    timeoutSeconds: 300
+    isCritical: true
+    onFailure: 'step:CleanupInfrastructure'
+    onCancel: 'step:CleanupInfrastructureOnCancel'
+    inputs:
+      ImageId: '{{ LatestAmiId }}'
+      InstanceType: '{{ InstanceType }}'
+      MinInstanceCount: 1
+      MaxInstanceCount: 1
+      # Cleanup finds the instance by this token, which only the launch call can set.
+      ClientToken: '{{ automation:EXECUTION_ID }}'
+      InstanceInitiatedShutdownBehavior: 'terminate'
+      # Expiry from first boot: '#!/bin/bash' then 'shutdown -h +200' (200 minutes, after maxDuration).
+      UserData: 'IyEvYmluL2Jhc2gKc2h1dGRvd24gLWggKzIwMAo='
+      SubnetId: '{{ SubnetId }}'
+      SecurityGroupIds:
+        - '{{ LoadGeneratorSecurityGroupId }}'
+      IamInstanceProfileName: 'SSM-Managed-Instance-Profile'
+      MetadataOptions:
+        HttpTokens: 'required'
+        HttpEndpoint: 'enabled'
+      TagSpecifications:
+        - ResourceType: 'instance'
+          Tags:
+            - Key: 'Name'
+              Value: 'FIS-DatabaseSpace-LoadGenerator'
+            - Key: 'FIS-Experiment'
+              Value: 'DatabaseSpaceExhaustion'
+            - Key: 'AutoCleanup'
+              Value: 'true'
+            - Key: 'ManagedBy'
+              Value: 'FIS-SSM-Automation'
+    outputs:
+      - Name: InstanceId
+        Selector: '$.InstanceIds[0]'
+        Type: String
+
+  - name: WaitForSSMAgent
+    action: 'aws:waitForAwsResourceProperty'
+    timeoutSeconds: 300
+    isCritical: true
+    onFailure: 'step:CleanupInfrastructure'
+    onCancel: 'step:CleanupInfrastructureOnCancel'
+    inputs:
+      Service: ssm
+      Api: DescribeInstanceInformation
+      InstanceInformationFilterList:
+        - key: InstanceIds
+          valueSet:
+            - '{{ LaunchLoadGenerator.InstanceId }}'
+      PropertySelector: '$.InstanceInformationList[0].PingStatus'
+      DesiredValues:
+        - Online
+
+  - name: InstallDatabaseClient
+    action: 'aws:runCommand'
+    timeoutSeconds: 900
+    isCritical: true
+    onFailure: 'step:CleanupInfrastructure'
+    onCancel: 'step:CleanupInfrastructureOnCancel'
+    inputs:
+      DocumentName: 'AWS-RunShellScript'
+      InstanceIds:
+        - '{{ LaunchLoadGenerator.InstanceId }}'
+      TimeoutSeconds: 120
+      Parameters:
+        executionTimeout: '840'
+        commands:
+        - |
+          #!/bin/bash
+          set -eo pipefail
+
+          # Expiry again, in case the user data didn't run: the instance terminates itself in 200 minutes.
+          shutdown -h +200
+
+          ENGINE="{{ DatabaseEngine }}"
+
+          echo "Installing database client for engine: $ENGINE"
+
+          if [ "$ENGINE" = "postgres" ]; then
+              dnf install -y postgresql15 python3-pip
+              pip3 install psycopg2-binary
+              echo "PostgreSQL client installed"
+
+          elif [ "$ENGINE" = "mysql" ]; then
+              dnf install -y mariadb105 python3-pip
+              pip3 install mysql-connector-python
+              echo "MySQL client installed"
+
+          elif [ "$ENGINE" = "sqlserver" ]; then
+              curl https://packages.microsoft.com/config/rhel/9/prod.repo | tee /etc/yum.repos.d/mssql-release.repo
+              ACCEPT_EULA=Y dnf install -y mssql-tools18 unixODBC-devel python3-pip
+              pip3 install pyodbc
+              echo "SQL Server tools installed"
+
+          elif [ "$ENGINE" = "oracle" ]; then
+              dnf install -y python3-pip libaio
+              dnf install -y https://download.oracle.com/otn_software/linux/instantclient/2340000/oracle-instantclient-basic-23.4.0.24.05-1.el9.x86_64.rpm
+              dnf install -y https://download.oracle.com/otn_software/linux/instantclient/2340000/oracle-instantclient-sqlplus-23.4.0.24.05-1.el9.x86_64.rpm
+              pip3 install oracledb
+              echo "Oracle Instant Client and oracledb installed"
+          else
+              echo "Unsupported database engine: $ENGINE"
+              exit 1
+          fi
+
+          dnf install -y aws-cli
+          pip3 install boto3
+
+          echo "Installation complete"
+
+  - name: FillAndHoldSpace
+    action: 'aws:runCommand'
+    # Duration <= 6,600 s plus a 300 s join grace fits executionTimeout 7,320 s, inside the step timeout.
+    timeoutSeconds: 7500
+    isCritical: true
+    onFailure: 'step:CleanupTables'
+    onCancel: 'step:StopLoadAndDropTablesOnCancel'
+    inputs:
+      DocumentName: 'AWS-RunShellScript'
+      InstanceIds:
+        - '{{ LaunchLoadGenerator.InstanceId }}'
+      TimeoutSeconds: 120
+      Parameters:
+        executionTimeout: '7320'
+        commands:
+        - |
+          #!/bin/bash
+          set -euo pipefail
+          umask 077
+
+          # Per-run state, in a directory only root can write, named by the execution ID.
+          BASE=/var/lib/fis-database-space-exhaustion
+          RUN_DIR="$BASE/{{ automation:EXECUTION_ID }}"
+          if [ ! -e "$BASE" ]; then
+              mkdir -m 0700 "$BASE"
+          fi
+          if [ -L "$BASE" ] || [ ! -d "$BASE" ] || [ "$(stat -c '%u %a' "$BASE")" != "0 700" ]; then
+              echo "ERROR: $BASE must be a directory owned by root with mode 0700"
+              exit 1
+          fi
+          # Hold this run's lock until the load is running and its PID is recorded. A stop's table step takes the
+          # same lock to leave a marker, so a load command that the agent starts after that step never starts.
+          exec 9>>"$BASE/{{ automation:EXECUTION_ID }}.lock"
+          if ! flock -w 60 9; then
+              echo "ERROR: could not take this run's lock within 60 s; no load was started."
+              exit 1
+          fi
+          if [ -e "$BASE/{{ automation:EXECUTION_ID }}.stopped" ]; then
+              echo "The experiment was stopped before this load started, so no load was started."
+              exit 1
+          fi
+          mkdir -m 0700 "$RUN_DIR"
+
+          # Written before the load script: no cleanup.sh means the load never started.
+          cat > "$RUN_DIR/cleanup.sh" << 'CLEANUP_EOF'
+          # Stops this run's load (by recorded PID and start time, or argv[1] = this run's script path), then
+          # drops this run's tables, failing and naming any that remain. Safe to run twice.
+          set -uo pipefail
+          # Arguments: seconds to wait after SIGTERM, table-drop deadline, hard timeout.
+          TERM_WAIT=$1
+          DEADLINE=$2
+          PY_TIMEOUT=$3
+          BASE=/var/lib/fis-database-space-exhaustion
+          RUN_DIR="$BASE/{{ automation:EXECUTION_ID }}"
+          SCRIPT="$RUN_DIR/fill_space.py"
+
+          start_time() { awk '{sub(/.*\) /, ""); print $20}' "/proc/$1/stat" 2>/dev/null; }
+          load_pids() {
+              {
+                  if [ -f "$RUN_DIR/load.pid" ]; then
+                      read -r rec_pid rec_start < "$RUN_DIR/load.pid" || true
+                      if [ -n "${rec_pid:-}" ] && [ -n "${rec_start:-}" ] && [ "$(start_time "$rec_pid")" = "$rec_start" ]; then
+                          echo "$rec_pid"
+                      fi
+                  fi
+                  for p in /proc/[0-9]*; do
+                      ARGS=()
+                      mapfile -d '' -t ARGS 2>/dev/null < "$p/cmdline" || continue
+                      if [ "${#ARGS[@]}" -ge 2 ] && [ "${ARGS[1]}" = "$SCRIPT" ] && [ "${ARGS[2]:-}" != "--cleanup" ]; then
+                          echo "${p#/proc/}"
+                      fi
+                  done
+              } | sort -u
+          }
+
+          KILL_FAILED=0
+          PIDS=$(load_pids)
+          if [ -n "$PIDS" ]; then
+              echo "Stopping this run's load process: $PIDS"
+              kill -TERM $PIDS || echo "Some of these processes had already exited."
+              for _ in $(seq 1 "$TERM_WAIT"); do
+                  [ -z "$(load_pids)" ] && break
+                  sleep 1
+              done
+              PIDS=$(load_pids)
+              if [ -n "$PIDS" ]; then
+                  kill -KILL $PIDS || echo "Some of these processes had already exited."
+                  sleep 1
+              fi
+              if [ -n "$(load_pids)" ]; then
+                  echo "ERROR: this run's load process is still running after SIGKILL: $(load_pids)"
+                  KILL_FAILED=1
+              fi
+          else
+              echo "No load process of this run is running."
+          fi
+
+          if [ ! -f "$SCRIPT" ]; then
+              echo "No load script in $RUN_DIR: the load never started, so there are no tables to drop."
+              exit "$KILL_FAILED"
+          fi
+          # Unbuffered, so what the cleanup printed survives a kill by timeout.
+          timeout "$PY_TIMEOUT" python3 -u "$SCRIPT" --cleanup \
+            "{{ DatabaseEngine }}" \
+            "{{ DatabaseEndpoint }}" \
+            "{{ DatabasePort }}" \
+            "{{ DatabaseName }}" \
+            "{{ DatabaseUser }}" \
+            "{{ DatabasePasswordSecretArn }}" \
+            "{{ global:REGION }}" \
+            "{{ automation:EXECUTION_ID }}" \
+            "$DEADLINE"
+          RC=$?
+          if [ "$RC" -eq 124 ]; then
+              echo "ERROR: table cleanup did not finish within ${PY_TIMEOUT}s; this run's fis_sp_ tables may remain."
+          fi
+          if [ "$RC" -ne 0 ]; then
+              exit "$RC"
+          fi
+          exit "$KILL_FAILED"
+          CLEANUP_EOF
+
+          # Renamed when complete, so a cleanup that finds fill_space.py knows it is whole.
+          cat > "$RUN_DIR/fill_space.py.tmp" << 'PYTHON_EOF'
+          import re
+          import os
+          import sys
+          import time
+          import json
+          import threading
+          import random
+          import string
+          import boto3
+          from datetime import datetime
+          from botocore.config import Config
+
+          # Longest timed phase the timeouts allow (PT110M); how long to wait for workers after it.
+          MAX_DURATION_SECONDS = 6600
+          JOIN_GRACE_SECONDS = 300
+          # Seed rows are built and inserted this many at a time, so a worker holds at most about 0.6 MB of them.
+          SEED_BATCH_ROWS = 50
+          # Single braces: Systems Manager reads double braces as document parameters.
+          ODBC_DRIVER = '{ODBC Driver 18 for SQL Server}'
+          # PostgreSQL application_name of this run's workers, so cleanup can end only those sessions.
+          RUN_APP_NAME = None
+
+          def ora_dsn(host, port, service):
+              # Oracle Net's own connect timeout (10 s).
+              return ('(DESCRIPTION=(TRANSPORT_CONNECT_TIMEOUT=10)(ADDRESS=(PROTOCOL=TCP)(HOST=%s)(PORT=%s))'
+                      '(CONNECT_DATA=(SERVICE_NAME=%s)))' % (host, port, service))
+
+          def parse_iso8601_duration(duration):
+              seconds = 0
+              duration = duration.replace('PT', '')
+
+              if 'H' in duration:
+                  hours, duration = duration.split('H')
+                  seconds += int(hours) * 3600
+
+              if 'M' in duration:
+                  minutes, duration = duration.split('M')
+                  seconds += int(minutes) * 60
+
+              if 'S' in duration:
+                  secs = duration.replace('S', '')
+                  if secs:
+                      seconds += int(secs)
+
+              return seconds
+
+          def generate_random_data(size_bytes=1024):
+              return ''.join(random.choices(string.ascii_letters + string.digits, k=size_bytes))
+
+          WORKER_SQL = {
+              'postgres': (
+                  "CREATE TABLE IF NOT EXISTS {t} (id BIGSERIAL PRIMARY KEY, padding BYTEA NOT NULL)",
+                  # EXTERNAL keeps the payload out of the TOAST compressor, so bytes written are bytes stored.
+                  "ALTER TABLE {t} ALTER COLUMN padding SET STORAGE EXTERNAL",
+                  "INSERT INTO {t} (padding) VALUES (%s)",
+                  "SELECT pg_total_relation_size('{t}')",
+                  "DROP TABLE IF EXISTS {t}"),
+              'mysql': (
+                  "CREATE TABLE IF NOT EXISTS {t} (id BIGINT AUTO_INCREMENT PRIMARY KEY, padding LONGBLOB NOT NULL)",
+                  None,
+                  "INSERT INTO {t} (padding) VALUES (%s)",
+                  "SELECT COALESCE(data_length + index_length, 0) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = '{t}'",
+                  "DROP TABLE IF EXISTS {t}"),
+              'sqlserver': (
+                  "IF NOT EXISTS (SELECT * FROM sysobjects WHERE name='{t}' AND xtype='U') CREATE TABLE {t} (id BIGINT IDENTITY(1,1) PRIMARY KEY, padding VARBINARY(MAX) NOT NULL)",
+                  None,
+                  "INSERT INTO {t} (padding) VALUES (?)",
+                  "SELECT COALESCE(SUM(reserved_page_count), 0) * 8192 FROM sys.dm_db_partition_stats WHERE object_id = OBJECT_ID('{t}')",
+                  "DROP TABLE IF EXISTS {t}"),
+              'oracle': (
+                  "BEGIN EXECUTE IMMEDIATE 'CREATE TABLE {t} (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, padding BLOB NOT NULL)'; EXCEPTION WHEN OTHERS THEN IF SQLCODE != -955 THEN RAISE; END IF; END;",
+                  None,
+                  "INSERT INTO {t} (padding) VALUES (:1)",
+                  # The LOB segment and its index hold almost all of a BLOB, so both are counted.
+                  "SELECT NVL(SUM(bytes), 0) FROM user_segments WHERE segment_name IN (SELECT UPPER('{t}') FROM dual"
+                  " UNION ALL SELECT segment_name FROM user_lobs WHERE table_name = UPPER('{t}')"
+                  " UNION ALL SELECT index_name FROM user_lobs WHERE table_name = UPPER('{t}'))",
+                  "DROP TABLE {t} PURGE"),
+          }
+
+          def generate_fill_rows(count, row_bytes):
+                  # urandom is incompressible, so page or LOB compression still consumes it.
+              return [(os.urandom(max(1, row_bytes)),) for _ in range(count)]
+
+          def batch_rows(rows_per_batch, remaining_bytes, row_bytes):
+                  # Shrink the last batch so a worker lands on target, not past it.
+              return max(1, min(rows_per_batch, -(-remaining_bytes // row_bytes)))
+
+          def fill_worker(engine, thread_id, endpoint, port, dbname, user, password,
+                          target_bytes, row_bytes, fill_deadline, table_name):
+              create, post_create, insert, size_q, drop = [
+                  None if s is None else s.format(t=table_name) for s in WORKER_SQL[engine]]
+              written = 0
+              measured = 0
+              error_count = 0
+              conn = None
+              try:
+                  conn = _connect(engine, endpoint, port, dbname, user, password, RUN_APP_NAME)
+                  conn.autocommit = True
+                  cursor = conn.cursor()
+
+                  # Oracle's create ignores only ORA-00955 (name already used), inside its own block. Any other
+                  # error fails the worker on every engine.
+                  cursor.execute(create)
+                  if post_create:
+                      cursor.execute(post_create)
+
+                  rows_per_batch = max(1, (16 * 1024 * 1024) // row_bytes)
+                  while written < target_bytes and time.time() < fill_deadline:
+                      rows = batch_rows(rows_per_batch, target_bytes - written, row_bytes)
+                      try:
+                          cursor.executemany(insert, generate_fill_rows(rows, row_bytes))
+                          written += rows * row_bytes
+                      except Exception as e:
+                          error_count += 1
+                          print(f"Worker {thread_id} insert error: {str(e)[:160]}", file=sys.stderr)
+                          if error_count > 10:
+                              break
+                          time.sleep(0.5)
+
+                      # Measured from the engine's catalogue, not the bytes-written counter.
+                  try:
+                      cursor.execute(size_q)
+                      row = cursor.fetchone()
+                      measured = int(row[0]) if row and row[0] is not None else 0
+                  except Exception as e:
+                      print(f"Worker {thread_id} size query failed: {str(e)[:160]}", file=sys.stderr)
+                  cursor.close()
+              except Exception as e:
+                  print(f"Worker {thread_id} failed: {str(e)[:200]}", file=sys.stderr)
+                  error_count += 1
+              finally:
+                  if conn:
+                      try:
+                          conn.close()
+                      except Exception:
+                          pass
+              return {'written': written, 'measured': measured, 'errors': error_count}
+
+
+          def exec_suffix_for(execution_id):
+              # 8 characters keeps table names under Oracle's 30-character identifier limit.
+              return re.sub(r'[^0-9a-zA-Z]', '', execution_id)[-8:].lower() or 'default'
+
+          def get_password(secret_arn, region):
+              sm = boto3.client('secretsmanager', region_name=region,
+                                config=Config(retries={'max_attempts': 5, 'mode': 'standard'}))
+              response = sm.get_secret_value(SecretId=secret_arn)
+              try:
+                  secret = json.loads(response['SecretString'])
+              except ValueError:
+                  return response['SecretString']
+              if isinstance(secret, dict) and 'password' in secret:
+                  return secret['password']
+              return response['SecretString']
+
+          def _connect(engine, endpoint, port, dbname, user, password, app_name):
+              # Used by the workers and the cleanup. app_name is PostgreSQL's application_name.
+              if engine == 'postgres':
+                  import psycopg2
+                  return psycopg2.connect(host=endpoint, port=port, database=dbname, user=user,
+                                          password=password, connect_timeout=10, application_name=app_name)
+              if engine == 'mysql':
+                  import mysql.connector
+                  return mysql.connector.connect(host=endpoint, port=port, database=dbname, user=user,
+                                                 password=password, connection_timeout=10)
+              if engine == 'sqlserver':
+                  import pyodbc
+                  cs = ('DRIVER=' + ODBC_DRIVER + ';SERVER=' + endpoint + ',' + str(port) + ';DATABASE=' + dbname +
+                        ';UID=' + user + ';PWD=' + password + ';TrustServerCertificate=yes')
+                  return pyodbc.connect(cs, timeout=10)
+              if engine == 'oracle':
+                  import oracledb
+                  oracledb.init_oracle_client()
+                  return oracledb.connect(user=user, password=password,
+                                          dsn=ora_dsn(endpoint, port, dbname))
+              raise ValueError('unknown engine ' + engine)
+
+          def _quote_ident(engine, name):
+              # Quote a catalog-sourced name by doubling the quote character.
+              if engine == 'mysql':
+                  return '`' + name.replace('`', '``') + '`'
+              if engine == 'sqlserver':
+                  return '[' + name.replace(']', ']]') + ']'
+              return '"' + name.replace('"', '""') + '"'
+
+          def _set_cleanup_timeouts(engine, cur):
+              # A DROP that can't get its lock fails in seconds, or at once on Oracle, which doesn't end the killed
+              # load's sessions: their tables are retried on the next pass. A failure to set this fails the cleanup.
+              if engine == 'postgres':
+                  cur.execute("SET lock_timeout = '3s'")
+                  cur.execute("SET statement_timeout = '8s'")
+              elif engine == 'mysql':
+                  cur.execute("SET SESSION lock_wait_timeout = 3")
+                  cur.execute("SET SESSION innodb_lock_wait_timeout = 3")
+              elif engine == 'sqlserver':
+                  cur.execute("SET LOCK_TIMEOUT 3000")
+              elif engine == 'oracle':
+                  cur.execute("ALTER SESSION SET DDL_LOCK_TIMEOUT = 0")
+
+          def _end_own_sessions(engine, cur, app_name):
+              # A killed client's statement can keep running, and keep its lock, until the server next writes to
+              # the socket. End this run's own sessions: on PostgreSQL by application_name; on MySQL and SQL
+              # Server, this user's sessions running a statement, other than a DROP, that names this run's tables.
+              if engine == 'postgres':
+                  cur.execute("SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                              "WHERE application_name = %s AND pid <> pg_backend_pid()) AS ended", (app_name,))
+                  return cur.fetchone()[0]
+              if engine == 'mysql':
+                  cur.execute("SELECT id FROM information_schema.processlist WHERE id <> CONNECTION_ID() AND user = "
+                              "SUBSTRING_INDEX(USER(), '@', 1) AND info LIKE %s AND info NOT LIKE 'DROP%%'",
+                              ('%' + app_name.replace('_', '\\_') + '\\_%',))
+              elif engine == 'sqlserver':
+                  # Without VIEW SERVER STATE, sys.dm_exec_requests shows only this session, so nothing would match.
+                  cur.execute("SELECT HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE')")
+                  if cur.fetchone()[0] != 1:
+                      raise RuntimeError('this user lacks VIEW SERVER STATE, so the sessions of this run were not ended')
+                  # SQL Server frees a session_id the instant its session ends and can reuse it at once, so a bare
+                  # KILL of an id listed a moment earlier may hit an unrelated session. Read each session's login_time
+                  # and KILL inside one guarded statement that fires only if a session with the same id, login_time
+                  # and login is still live at the check. That narrows the race to the gap between the check and the
+                  # KILL within one statement; a reused id or an already-ended session is then not killed.
+                  cur.execute("SELECT r.session_id, s.login_time FROM sys.dm_exec_requests r JOIN "
+                              "sys.dm_exec_sessions s ON s.session_id = r.session_id CROSS APPLY "
+                              "sys.dm_exec_sql_text(r.sql_handle) t WHERE r.session_id <> @@SPID AND "
+                              "s.login_name = SUSER_SNAME() AND t.text LIKE ? AND LTRIM(t.text) NOT LIKE 'DROP%'",
+                              ('%' + app_name.replace('_', '[_]') + '[_]%',))
+                  rows = cur.fetchall()
+                  ended, failed = 0, None
+                  for sid, login_time in rows:
+                      try:
+                          # CONVERT(datetime, ?) matches login_time's type: a datetime2 parameter would not compare
+                          # equal to the datetime column under compatibility level 130 or later.
+                          cur.execute("SET NOCOUNT ON; DECLARE @k int = 0; IF EXISTS (SELECT 1 FROM "
+                                      "sys.dm_exec_sessions WHERE session_id = ? AND login_time = CONVERT(datetime, ?) "
+                                      "AND login_name = SUSER_SNAME()) BEGIN EXEC('KILL %d'); SET @k = 1; END; "
+                                      "SELECT @k" % int(sid), (int(sid), login_time))
+                          ended += int(cur.fetchone()[0])
+                      except Exception as e:
+                          # A session that ended between the check and the KILL is not a failure (SQL Server 6106).
+                          # Any other error is raised once every listed session has been tried.
+                          if 'is not an active process ID' not in str(e) and '(6106)' not in str(e):
+                              failed = failed or e
+                  if failed is not None:
+                      raise RuntimeError(f'ended {ended} of {len(rows)} listed sessions of this run: {failed}')
+                  return ended
+              else:
+                  return 0
+              ids = [int(r[0]) for r in cur.fetchall()]
+              ended, failed = 0, None
+              for i in ids:
+                  try:
+                      cur.execute('KILL %d' % i)
+                      ended += 1
+                  except Exception as e:
+                      # A session that ended on its own after the listing is not a failure (MySQL 1094, SQL
+                      # Server 6106). Any other error is raised once every listed session has been tried.
+                      text = str(e)
+                      if 'Unknown thread id' not in text and 'is not an active process ID' not in text:
+                          failed = failed or e
+              if failed is not None:
+                  raise RuntimeError(f'ended {ended} of {len(ids)} listed sessions of this run: {failed}')
+              return ended
+
+          def _list_tables(engine, cur, dbname, exec_suffix):
+              if engine == 'postgres':
+                  cur.execute("SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename ~ %s",
+                              ('^fis_sp_' + exec_suffix + '_',))
+              elif engine == 'mysql':
+                  cur.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = %s "
+                              "AND table_name LIKE %s", (dbname, 'fis\\_sp\\_' + exec_suffix + '\\_%'))
+              elif engine == 'sqlserver':
+                  cur.execute("SELECT name FROM sys.tables WHERE schema_id = SCHEMA_ID() AND name LIKE ?",
+                              ('fis[_]sp[_]' + exec_suffix + '[_]%',))
+              elif engine == 'oracle':
+                  cur.execute("SELECT table_name FROM user_tables WHERE table_name LIKE :1 ESCAPE '\\'",
+                              ['FIS\\_SP\\_' + exec_suffix.upper() + '\\_%'])
+              else:
+                  raise ValueError('unknown engine ' + engine)
+              return sorted(r[0] for r in cur.fetchall())
+
+          def _drop_table(engine, cur, name):
+              if engine == 'postgres':
+                  from psycopg2 import sql
+                  cur.execute(sql.SQL('DROP TABLE IF EXISTS {}').format(sql.Identifier(name)))
+              elif engine == 'oracle':
+                  cur.execute('DROP TABLE ' + _quote_ident('oracle', name) + ' PURGE')
+              else:
+                  cur.execute('DROP TABLE IF EXISTS ' + _quote_ident(engine, name))
+
+          def cleanup_tables(engine, endpoint, port, dbname, user, password, exec_suffix, deadline):
+              """Drop every table this execution created (fis_sp_<exec_suffix>_*), retrying until the deadline, and
+              return how many drops succeeded and which tables are still there, from a final catalog query."""
+              # The killed load's sessions can hold every connection slot for a few seconds, so retry a failed
+              # connection every 2 s, for up to 45 s and until 14 s before the deadline. Refusals at the connection
+              # limit come back at once; a connect that hangs is bounded by the driver's own timeout.
+              retry_until = min(deadline - 14, time.time() + 45)
+              warned = None
+              while True:
+                  try:
+                      conn = _connect(engine, endpoint, port, dbname, user, password, 'fis_sp_cleanup_' + exec_suffix)
+                      break
+                  except Exception as e:
+                      if time.time() > retry_until:
+                          raise
+                      if str(e) != warned:
+                          warned = str(e)
+                          print(f"WARNING: could not connect to the database, retrying: {str(e).strip()[:200]}")
+                      time.sleep(2)
+              conn.autocommit = True
+              cur = conn.cursor()
+              dropped = 0
+              errors = {}
+              warned = None
+              try:
+                  _set_cleanup_timeouts(engine, cur)
+                  while True:
+                      try:
+                          ended = _end_own_sessions(engine, cur, 'fis_sp_' + exec_suffix)
+                          if ended:
+                              print(f"Ended {ended} database session(s) of this run")
+                      except Exception as e:
+                          # Not fatal on its own: the final catalog query below decides the result.
+                          if str(e) != warned:
+                              warned = str(e)
+                              print(f"WARNING: could not end this run's database sessions: {e}")
+                      names = _list_tables(engine, cur, dbname, exec_suffix)
+                      if not names:
+                          break
+                      for name in names:
+                          if time.time() > deadline - 10:
+                              break
+                          try:
+                              _drop_table(engine, cur, name)
+                              dropped += 1
+                              errors.pop(name, None)
+                          except Exception as e:
+                              errors[name] = str(e).strip()[:200]
+                      if time.time() > deadline - 12:
+                          break
+                      if errors:
+                          time.sleep(2)
+                  remaining = _list_tables(engine, cur, dbname, exec_suffix)
+              finally:
+                  cur.close()
+                  conn.close()
+              return {'dropped': dropped, 'remaining': remaining,
+                      'errors': dict((k, v) for k, v in errors.items() if k in remaining)}
+
+          def cleanup_entry(argv):
+              engine, endpoint, port, dbname, user, secret_arn, region, execution_id, deadline_seconds = (
+                  argv[0], argv[1], int(argv[2]), argv[3], argv[4], argv[5], argv[6], argv[7], int(argv[8]))
+              deadline = time.time() + deadline_seconds
+              exec_suffix = exec_suffix_for(execution_id)
+              pattern = f"fis_sp_{exec_suffix}_*"
+              print("=== Database Space Exhaustion Table Cleanup ===")
+              print(f"Engine: {engine}  Database: {dbname}  Tables: {pattern}  Deadline: {deadline_seconds}s")
+              try:
+                  password = get_password(secret_arn, region)
+                  out = cleanup_tables(engine, endpoint, port, dbname, user, password, exec_suffix, deadline)
+              except Exception as e:
+                  print(f"ERROR: table cleanup failed before it could finish: {e}")
+                  print(f"Tables matching {pattern} may remain in database {dbname}. "
+                        "Drop them by hand as the README's Stop Conditions section describes.")
+                  sys.exit(1)
+              # The count comes first: Systems Manager cuts a step's failure message at 1,024 characters.
+              print(f"Dropped {out['dropped']} table(s); {len(out['remaining'])} of this run's tables remain")
+              if out['remaining']:
+                  print("ERROR: these tables remain in database " + dbname + " and must be dropped by hand: " +
+                        ', '.join(out['remaining']))
+                  for name, err in out['errors'].items():
+                      print(f"  {name}: {err}")
+              print(json.dumps(out))
+              if out['remaining']:
+                  sys.exit(1)
+
+          def main():
+              global RUN_APP_NAME
+              engine = sys.argv[1]
+              endpoint = sys.argv[2]
+              port = int(sys.argv[3])
+              dbname = sys.argv[4]
+              user = sys.argv[5]
+              secret_arn = sys.argv[6]
+              worker_threads = int(sys.argv[7])
+              experiment_duration_iso = sys.argv[8]
+              target_space_gb = float(sys.argv[9])
+              row_size_mb = float(sys.argv[10])
+              fill_timeout_iso = sys.argv[11]
+              min_space_percent = float(sys.argv[12])
+              region = sys.argv[13]
+              execution_id = sys.argv[14]
+
+              # A stop's table step writes this marker before it looks for the load. This check runs once this
+              # process exists, so either that step finds this process or this process finds the marker.
+              if os.path.exists('/var/lib/fis-database-space-exhaustion/' + execution_id + '.stopped'):
+                  print("The experiment was stopped before this load started, so no load was started.")
+                  sys.exit(1)
+
+              hold_seconds = parse_iso8601_duration(experiment_duration_iso)
+              fill_timeout = parse_iso8601_duration(fill_timeout_iso)
+              if hold_seconds <= 0 or fill_timeout <= 0 or hold_seconds + fill_timeout > MAX_DURATION_SECONDS:
+                  print(f"ERROR: FillTimeout {fill_timeout_iso} plus ExperimentDuration {experiment_duration_iso} is "
+                        f"{fill_timeout + hold_seconds}s; each must be more than 0 and together at most "
+                        f"{MAX_DURATION_SECONDS}s. No load was started.")
+                  sys.exit(2)
+
+              row_bytes = int(row_size_mb * 1024 * 1024)
+              if row_bytes < 1024:
+                  print(f"ERROR: RowSizeMB {row_size_mb} is {row_bytes} bytes; it must be at least 1024. "
+                        "No load was started.")
+                  sys.exit(2)
+              if worker_threads < 1:
+                  print("ERROR: WorkerThreads must be at least 1. No load was started.")
+                  sys.exit(2)
+
+              target_bytes = int(target_space_gb * (1024 ** 3))
+              per_worker_target = max(row_bytes, target_bytes // worker_threads)
+
+              # Table names are unique per execution, so runs never collide and cleanup drops only its own.
+              exec_suffix = exec_suffix_for(execution_id)
+              RUN_APP_NAME = 'fis_sp_' + exec_suffix
+
+              print(f"=== Database Space Exhaustion === {engine} {endpoint}:{port} db={dbname} user={user}")
+              print(f"Target {target_space_gb} GiB over {worker_threads} worker(s), "
+                    f"{per_worker_target / (1024 ** 3):.3f} GiB each, rows of {row_bytes / (1024 * 1024):.3f} MiB; "
+                    f"fill<={fill_timeout}s hold={hold_seconds}s; tables fis_sp_{exec_suffix}_*")
+
+              print("Retrieving database password from Secrets Manager...")
+              try:
+                  password = get_password(secret_arn, region)
+              except Exception as e:
+                  print(f"ERROR: Failed to retrieve password: {str(e)}")
+                  sys.exit(1)
+              print("Password retrieved successfully")
+
+              WORKER_SQL[engine]  # an unknown engine fails here, before any worker starts
+
+              fill_deadline = time.time() + fill_timeout
+              threads = []
+              results = [None] * worker_threads
+
+              print(f"Launching {worker_threads} fill worker(s)...")
+              for i in range(worker_threads):
+                  # No worker starts after the fill window ends, so FillTimeout bounds the fill.
+                  if time.time() >= fill_deadline:
+                      break
+                  table_name = f"fis_sp_{exec_suffix}_{i + 1}"
+
+                  def run_worker(idx=i, tbl=table_name):
+                      results[idx] = fill_worker(
+                          engine, idx + 1, endpoint, port, dbname, user, password,
+                          per_worker_target, row_bytes, fill_deadline, tbl
+                      )
+
+                  thread = threading.Thread(target=run_worker, daemon=True)
+                  thread.start()
+                  threads.append(thread)
+                  time.sleep(0.1)
+
+              started = len(threads)
+              if started < worker_threads:
+                  print(f"The fill window ended after {started} of {worker_threads} workers had started; "
+                        "no more were started.")
+
+              # Bounded wait: a hung worker fails the run instead of holding the step to its timeout.
+              join_deadline = fill_deadline + JOIN_GRACE_SECONDS
+              for thread in threads:
+                  thread.join(timeout=max(0, join_deadline - time.time()))
+              hung_workers = sum(1 for t in threads if t.is_alive())
+
+              written = sum(r['written'] for r in results if r)
+              measured = sum(r['measured'] for r in results if r)
+              errors = sum(r['errors'] for r in results if r)
+              achieved_percent = (measured / target_bytes * 100) if target_bytes else 0
+              fault_injected = measured > 0 and achieved_percent >= min_space_percent and hung_workers == 0
+
+              print(f"=== Fill complete === workers {started}/{worker_threads}, written "
+                    f"{written / (1024 ** 3):.3f} GiB, measured {measured / (1024 ** 3):.3f} GiB of "
+                    f"{target_bytes / (1024 ** 3):.3f} GiB ({achieved_percent:.1f}%), errors {errors}, "
+                    f"hung {hung_workers}")
+
+              result = {
+                  "StartedWorkers": started,
+                  "TotalWorkers": worker_threads,
+                  "TargetBytes": target_bytes,
+                  "BytesWritten": written,
+                  "SpaceConsumedBytes": measured,
+                  "AchievedPercentage": round(achieved_percent, 1),
+                  "WorkerErrors": errors,
+                  "HungWorkers": hung_workers,
+                  "HoldSeconds": hold_seconds,
+                  "FaultInjected": fault_injected
+              }
+              print(json.dumps(result))
+
+              if hung_workers:
+                  print(f"ERROR: {hung_workers} worker(s) did not finish within {JOIN_GRACE_SECONDS}s of the end of "
+                        "the fill window (an insert or connection hung). Their tables are dropped by the cleanup step.")
+                  sys.exit(1)
+              if not fault_injected:
+                  print(f"ERROR: Fault was not reliably injected - {achieved_percent:.1f}% of the "
+                        f"{target_space_gb} GiB target was measured as consumed (minimum required: "
+                        f"{min_space_percent}%).")
+                  if started < worker_threads:
+                      print(f"{worker_threads - started} worker(s) never started before the fill window ended. "
+                            "Raise FillTimeout, lower TargetSpaceGB, or lower WorkerThreads.")
+                  sys.exit(1)
+
+              # Tables staying in place is the hold; cleanup drops them on every path.
+              print(f"Target reached; holding the consumed space for {hold_seconds}s.")
+              held_until = time.time() + hold_seconds
+              while time.time() < held_until:
+                  time.sleep(min(30, max(0, held_until - time.time())))
+              print("Hold complete; the cleanup step now drops this run's tables.")
+
+          if __name__ == '__main__':
+              if len(sys.argv) > 1 and sys.argv[1] == '--cleanup':
+                  cleanup_entry(sys.argv[2:])
+              else:
+                  main()
+          PYTHON_EOF
+          mv "$RUN_DIR/fill_space.py.tmp" "$RUN_DIR/fill_space.py"
+
+          # Record the load's PID and start time; cleanup signals the PID only while the start time matches.
+          python3 "$RUN_DIR/fill_space.py" \
+            "{{ DatabaseEngine }}" \
+            "{{ DatabaseEndpoint }}" \
+            "{{ DatabasePort }}" \
+            "{{ DatabaseName }}" \
+            "{{ DatabaseUser }}" \
+            "{{ DatabasePasswordSecretArn }}" \
+            "{{ WorkerThreads }}" \
+            "{{ ExperimentDuration }}" \
+            "{{ TargetSpaceGB }}" \
+            "{{ RowSizeMB }}" \
+            "{{ FillTimeout }}" \
+            "{{ MinSpaceAchievedPercentage }}" \
+            "{{ global:REGION }}" \
+            "{{ automation:EXECUTION_ID }}" 9>&- &
+          LOAD_PID=$!
+          LOAD_START=$(awk '{sub(/.*\) /, ""); print $20}' "/proc/$LOAD_PID/stat" 2>/dev/null || true)
+          echo "$LOAD_PID $LOAD_START" > "$RUN_DIR/load.pid"
+          exec 9>&-
+          set +e
+          wait "$LOAD_PID"
+          RC=$?
+          # The cleanup steps need less than 10 minutes. If Systems Manager skips them, the instance terminates
+          # itself then, not at the 200-minute expiry. This asks logind directly, so a failed request schedules nothing,
+          # and timeout bounds it to 6 s (busctl's own timeout doesn't cover connecting to the bus).
+          timeout -k 1 5 busctl --timeout=4 call org.freedesktop.login1 /org/freedesktop/login1 \
+              org.freedesktop.login1.Manager ScheduleShutdown st poweroff "$(( ($(date +%s) + 600) * 1000000 ))" \
+              >/dev/null 2>&1 || echo "WARNING: could not schedule the instance's shutdown in 10 minutes."
+          exit $RC
+
+
+  - name: CleanupTables
+    # Normal and failure path: no cancel window applies, so the drop retries for up to 180 s.
+    action: 'aws:runCommand'
+    timeoutSeconds: 300
+    isCritical: true
+    onFailure: 'step:CleanupInfrastructure'
+    onCancel: 'step:StopLoadAndDropTablesOnCancel'
+    nextStep: CleanupInfrastructure
+    inputs:
+      DocumentName: 'AWS-RunShellScript'
+      InstanceIds:
+        - '{{ LaunchLoadGenerator.InstanceId }}'
+      TimeoutSeconds: 60
+      Parameters:
+        executionTimeout: '240'
+        commands:
+        - |
+          #!/bin/bash
+          # If Systems Manager skips the step after this one, the instance terminates itself in 10 minutes. This asks
+          # logind directly, so a failed request schedules nothing, and timeout bounds it to 6 s.
+          timeout -k 1 5 busctl --timeout=4 call org.freedesktop.login1 /org/freedesktop/login1 \
+              org.freedesktop.login1.Manager ScheduleShutdown st poweroff "$(( ($(date +%s) + 600) * 1000000 ))" \
+              >/dev/null 2>&1 || echo "WARNING: could not schedule the instance's shutdown in 10 minutes."
+          # Run this run's own cleanup script, which FillAndHoldSpace wrote before it started the load.
+          BASE=/var/lib/fis-database-space-exhaustion
+          RUN_DIR="$BASE/{{ automation:EXECUTION_ID }}"
+          # Mark this run stopped before the no-cleanup-script exit below, under the lock the load step holds while it
+          # starts the load, so a load command the agent has queued but not yet started never starts even when this run
+          # failed before writing cleanup.sh. Same create-and-mark path as StopLoadAndDropTablesOnCancel.
+          if [ ! -e "$BASE" ]; then
+              mkdir -m 0700 "$BASE" || true
+          fi
+          if [ -L "$BASE" ] || [ ! -d "$BASE" ] || [ "$(stat -c '%u %a' "$BASE")" != "0 700" ]; then
+              echo "ERROR: $BASE must be a directory owned by root with mode 0700; not marking the run stopped."
+              exit 1
+          fi
+          exec 9>>"$BASE/{{ automation:EXECUTION_ID }}.lock"
+          flock -w 2 9 || echo "WARNING: could not take this run's lock within 2 s; the load checks the marker itself, so marking the run stopped anyway."
+          : > "$BASE/{{ automation:EXECUTION_ID }}.stopped"
+          exec 9>&-
+          if [ ! -f "$RUN_DIR/cleanup.sh" ]; then
+              echo "No cleanup script in $RUN_DIR: the load never started on this instance, so there is nothing to stop or drop."
+              exit 0
+          fi
+          for f in "$BASE" "$RUN_DIR" "$RUN_DIR/cleanup.sh"; do
+              if [ -L "$f" ] || [ "$(stat -c '%u' "$f")" != "0" ] || [ $(( 0$(stat -c '%a' "$f") & 077 )) -ne 0 ]; then
+                  echo "ERROR: $f is not owned by root and private to it; not running it."
+                  exit 1
+              fi
+          done
+          exec bash "$RUN_DIR/cleanup.sh" 10 180 200
+
+
+  - name: CleanupInfrastructure
+    # Normal and failure path: terminate this run's load generator, within a 120 s deadline.
+    action: 'aws:executeScript'
+    timeoutSeconds: 180
+    isCritical: true
+    onFailure: 'Abort'
+    onCancel: 'step:CleanupInfrastructureOnCancel'
+    isEnd: true
+    inputs:
+      Runtime: python3.11
+      Handler: cleanup_infrastructure
+      Script: |
+        import re
+        import time
+        import boto3
+        from botocore.config import Config
+
+        def cleanup_infrastructure(events, context):
+            # Terminate this run's instances, found by client token; raise naming any not shutting down.
+            xid = events['ExecutionId']
+            start = time.time()
+            deadline = start + int(events['DeadlineSeconds'])
+            tables = 'fis_sp_' + (re.sub('[^0-9a-zA-Z]', '', xid)[-8:].lower() or 'default') + '_*'
+            # Each call gives up within about 48 s (3 attempts of 5 s connect and 10 s read, and backoff).
+            ec2 = boto3.client('ec2', config=Config(connect_timeout=5, read_timeout=10,
+                                                    retries={'total_max_attempts': 3, 'mode': 'standard'}))
+            done, asked, seen = [], set(), {}
+            known = {'err': 'not listed', 'pending': [], 'term': None}
+
+            def sweep():
+                # Terminate this run's instances; return those not yet shutting down, or None if the listing failed.
+                # No call starts within 8 s of the deadline, so the step raises before its timeout.
+                if time.time() > deadline - 8:
+                    return None
+                try:
+                    pages = list(ec2.get_paginator('describe_instances').paginate(
+                        Filters=[{'Name': 'client-token', 'Values': [xid]}]))
+                except Exception as e:
+                    known['err'] = str(e)
+                    return None
+                insts = [i for p in pages for r in p['Reservations'] for i in r['Instances']]
+                seen.update((i['InstanceId'], i['State']['Name']) for i in insts)
+                found = [i['InstanceId'] for i in insts if i['State']['Name'] not in ('shutting-down', 'terminated')]
+                known.update(err=None, pending=found)
+                new = [i for i in found if i not in asked]
+                if new and time.time() <= deadline - 8:
+                    try:
+                        ec2.terminate_instances(InstanceIds=new)
+                        asked.update(new)
+                        known['term'] = None
+                        done.append('terminating ' + ', '.join(new))
+                    except Exception as e:
+                        known['term'] = 'terminating ' + ', '.join(new) + ': ' + str(e)
+                return found
+
+            # EC2 lists are eventually consistent, so an instance launched seconds before a stop can be missing at
+            # first. List until a listing started at least 20 s after the start shows nothing still running; a
+            # failed listing is retried. The wait ends 15 s before the deadline.
+            swept = time.time()
+            pending = sweep()
+            while time.time() < deadline - 15 and (pending != [] or swept < start + 20):
+                wait = 5 if pending != [] else start + 20 - time.time()
+                time.sleep(max(0, min(wait, deadline - 15 - time.time())))
+                swept = time.time()
+                pending = sweep()
+
+            problems, left = [], pending
+            if pending is None:
+                problems.append('listing instances: ' + (known['err'] or 'not done before the deadline'))
+                left = known['pending']
+            if left:
+                problems.append('not shutting down: ' + ', '.join(left) +
+                                ('; ' + known['term'] if known['term'] else ''))
+            done = list(dict.fromkeys(done))
+            report = done + [k + ' is ' + v for k, v in seen.items()]
+            print('; '.join(report) or 'Nothing of this run was found.')
+            if problems:
+                raise RuntimeError('Cleanup of execution ' + xid + ' is incomplete: ' + '; '.join(problems) +
+                                   '. Tables ' + tables + ' may also remain if a table step failed.'
+                                   ' See the README Stop Conditions section for the manual restore.')
+            return {'Done': done, 'Instances': seen, 'Tables': tables}
+      InputPayload:
+        ExecutionId: '{{ automation:EXECUTION_ID }}'
+        DeadlineSeconds: '120'
+
+  - name: StopLoadAndDropTablesOnCancel
+    # Stop path. Automation runs the cancel workflow for at most two minutes, so this step is held
+    # to 45 s and CleanupInfrastructureOnCancel to 60 s.
+    action: 'aws:runCommand'
+    timeoutSeconds: 45
+    isCritical: true
+    onFailure: 'step:CleanupInfrastructureOnCancel'
+    onCancel: 'step:CleanupInfrastructureOnCancel'
+    nextStep: CleanupInfrastructureOnCancel
+    inputs:
+      DocumentName: 'AWS-RunShellScript'
+      InstanceIds:
+        - '{{ LaunchLoadGenerator.InstanceId }}'
+      TimeoutSeconds: 30
+      Parameters:
+        executionTimeout: '40'
+        commands:
+        - |
+          #!/bin/bash
+          umask 077
+          BASE=/var/lib/fis-database-space-exhaustion
+          RUN_DIR="$BASE/{{ automation:EXECUTION_ID }}"
+          # Mark this run stopped, under the lock the load step holds while it starts the load, so a load the agent
+          # hasn't started yet never starts. The load step creates the same directory the same way.
+          if [ ! -e "$BASE" ]; then
+              mkdir -m 0700 "$BASE" || true
+          fi
+          if [ -L "$BASE" ] || [ ! -d "$BASE" ] || [ "$(stat -c '%u %a' "$BASE")" != "0 700" ]; then
+              echo "ERROR: $BASE must be a directory owned by root with mode 0700; not running the cleanup."
+              exit 1
+          fi
+          exec 9>>"$BASE/{{ automation:EXECUTION_ID }}.lock"
+          flock -w 2 9 || echo "WARNING: could not take this run's lock within 2 s; the load checks the marker itself, so marking the run stopped anyway."
+          : > "$BASE/{{ automation:EXECUTION_ID }}.stopped"
+          exec 9>&-
+          # If Systems Manager skips the step after this one, the instance terminates itself in 10 minutes. This asks
+          # logind directly, so a failed request schedules nothing. It runs in the background, bounded to 6 s, so a
+          # slow D-Bus can't delay the cleanup below.
+          { timeout -k 1 5 busctl --timeout=4 call org.freedesktop.login1 /org/freedesktop/login1 \
+              org.freedesktop.login1.Manager ScheduleShutdown st poweroff "$(( ($(date +%s) + 600) * 1000000 ))" \
+              >/dev/null 2>&1 || echo "WARNING: could not schedule the instance's shutdown in 10 minutes."; } &
+          # Run this run's own cleanup script, which FillAndHoldSpace wrote before it started the load.
+          if [ ! -f "$RUN_DIR/cleanup.sh" ]; then
+              echo "No cleanup script in $RUN_DIR: the load never started on this instance, so there is nothing to stop or drop."
+              exit 0
+          fi
+          for f in "$BASE" "$RUN_DIR" "$RUN_DIR/cleanup.sh"; do
+              if [ -L "$f" ] || [ "$(stat -c '%u' "$f")" != "0" ] || [ $(( 0$(stat -c '%a' "$f") & 077 )) -ne 0 ]; then
+                  echo "ERROR: $f is not owned by root and private to it; not running it."
+                  exit 1
+              fi
+          done
+          exec bash "$RUN_DIR/cleanup.sh" 2 25 30
+
+
+  - name: CleanupInfrastructureOnCancel
+    # Stop path: the same cleanup, held to 60 s.
+    action: 'aws:executeScript'
+    timeoutSeconds: 60
+    isCritical: true
+    onFailure: 'Abort'
+    onCancel: 'Abort'
+    isEnd: true
+    inputs:
+      Runtime: python3.11
+      Handler: cleanup_infrastructure
+      Script: |
+        import re
+        import time
+        import boto3
+        from botocore.config import Config
+
+        def cleanup_infrastructure(events, context):
+            # Terminate this run's instances, found by client token; raise naming any not shutting down.
+            xid = events['ExecutionId']
+            start = time.time()
+            deadline = start + int(events['DeadlineSeconds'])
+            tables = 'fis_sp_' + (re.sub('[^0-9a-zA-Z]', '', xid)[-8:].lower() or 'default') + '_*'
+            # Each call gives up within about 11 s (2 attempts of 2 s connect and 3 s read, and backoff), so one
+            # started 8 s before the 50 s deadline still ends before the step's 60 s.
+            ec2 = boto3.client('ec2', config=Config(connect_timeout=2, read_timeout=3,
+                                                    retries={'total_max_attempts': 2, 'mode': 'standard'}))
+            done, asked, seen = [], set(), {}
+            known = {'err': 'not listed', 'pending': [], 'term': None}
+
+            def sweep():
+                # Terminate this run's instances; return those not yet shutting down, or None if the listing failed.
+                # No call starts within 8 s of the deadline, so the step raises before its timeout.
+                if time.time() > deadline - 8:
+                    return None
+                try:
+                    pages = list(ec2.get_paginator('describe_instances').paginate(
+                        Filters=[{'Name': 'client-token', 'Values': [xid]}]))
+                except Exception as e:
+                    known['err'] = str(e)
+                    return None
+                insts = [i for p in pages for r in p['Reservations'] for i in r['Instances']]
+                seen.update((i['InstanceId'], i['State']['Name']) for i in insts)
+                found = [i['InstanceId'] for i in insts if i['State']['Name'] not in ('shutting-down', 'terminated')]
+                known.update(err=None, pending=found)
+                new = [i for i in found if i not in asked]
+                if new and time.time() <= deadline - 8:
+                    try:
+                        ec2.terminate_instances(InstanceIds=new)
+                        asked.update(new)
+                        known['term'] = None
+                        done.append('terminating ' + ', '.join(new))
+                    except Exception as e:
+                        known['term'] = 'terminating ' + ', '.join(new) + ': ' + str(e)
+                return found
+
+            # EC2 lists are eventually consistent, so an instance launched seconds before a stop can be missing at
+            # first. List until a listing started at least 20 s after the start shows nothing still running; a
+            # failed listing is retried. The wait ends 15 s before the deadline.
+            swept = time.time()
+            pending = sweep()
+            while time.time() < deadline - 15 and (pending != [] or swept < start + 20):
+                wait = 5 if pending != [] else start + 20 - time.time()
+                time.sleep(max(0, min(wait, deadline - 15 - time.time())))
+                swept = time.time()
+                pending = sweep()
+
+            problems, left = [], pending
+            if pending is None:
+                problems.append('listing instances: ' + (known['err'] or 'not done before the deadline'))
+                left = known['pending']
+            if left:
+                problems.append('not shutting down: ' + ', '.join(left) +
+                                ('; ' + known['term'] if known['term'] else ''))
+            done = list(dict.fromkeys(done))
+            report = done + [k + ' is ' + v for k, v in seen.items()]
+            print('; '.join(report) or 'Nothing of this run was found.')
+            if problems:
+                raise RuntimeError('Cleanup of execution ' + xid + ' is incomplete: ' + '; '.join(problems) +
+                                   '. Tables ' + tables + ' may also remain if a table step failed.'
+                                   ' See the README Stop Conditions section for the manual restore.')
+            return {'Done': done, 'Instances': seen, 'Tables': tables}
+      InputPayload:
+        ExecutionId: '{{ automation:EXECUTION_ID }}'
+        DeadlineSeconds: '50'
+
+outputs:
+  - LaunchLoadGenerator.InstanceId

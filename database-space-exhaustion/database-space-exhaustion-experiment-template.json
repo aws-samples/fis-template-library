@@ -1,0 +1,30 @@
+{
+    "description": "Database Space Exhaustion - Creates ephemeral load generator to consume a configurable amount of database storage, hold it, then drop the tables it created",
+    "targets": {},
+    "actions": {
+        "FillAndHoldSpace": {
+            "actionId": "aws:ssm:start-automation-execution",
+            "description": "Fill a configurable amount of database storage, hold it for the experiment duration, then drop this run's tables",
+            "parameters": {
+                "documentArn": "arn:aws:ssm:<YOUR REGION>:<YOUR AWS ACCOUNT>:document/DatabaseSpaceExhaustion-Automation",
+                "documentParameters": "{\"DatabaseEngine\": \"postgres\", \"DatabaseEndpoint\": \"<YOUR DATABASE ENDPOINT>\", \"DatabasePort\": \"5432\", \"DatabaseName\": \"postgres\", \"DatabaseUser\": \"postgres\", \"DatabasePasswordSecretArn\": \"<YOUR SECRET ARN>\", \"WorkerThreads\": \"5\", \"TargetSpaceGB\": \"10\", \"RowSizeMB\": \"1\", \"FillTimeout\": \"PT30M\", \"ExperimentDuration\": \"PT15M\", \"MinSpaceAchievedPercentage\": \"90\", \"SubnetId\": \"<YOUR SUBNET ID>\", \"LoadGeneratorSecurityGroupId\": \"<YOUR LOAD GENERATOR SECURITY GROUP ID>\", \"InstanceType\": \"t3.medium\"}",
+                "maxDuration": "PT180M"
+            }
+        }
+    },
+    "stopConditions": [
+        {
+            "source": "none"
+        }
+    ],
+    "roleArn": "arn:aws:iam::<YOUR AWS ACCOUNT>:role/DatabaseSpaceExhaustion-FIS-Role",
+    "tags": {
+        "Name": "Database-space-exhaustion",
+        "ExperimentType": "DatabaseSpaceExhaustion",
+        "DatabaseEngine": "postgres"
+    },
+    "experimentOptions": {
+        "accountTargeting": "single-account",
+        "emptyTargetResolutionMode": "fail"
+    }
+}
